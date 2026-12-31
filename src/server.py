@@ -21,6 +21,7 @@ from src.fearless_engine import (
     export_scouting_brief,
     preview_fearless_impact,
     recommend_next_actions,
+    simulate_series_drafts,
 )
 from src.grid_ingest import GridScoutingStore, generate_sample_series_jsonl
 
@@ -171,7 +172,7 @@ INDEX_HTML = """<!doctype html>
 <body>
 <header>
   <div>
-    <h1>FearlessCoach <span id="formatBadge" class="badge live">Bo5 Fearless Ready</span> <span id="scoreBadge" class="badge">Score 0 - 0</span> <span class="badge">GRID SQLite v0.5.0</span></h1>
+    <h1>FearlessCoach <span id="formatBadge" class="badge live">Bo5 Fearless Ready</span> <span id="scoreBadge" class="badge">Score 0 - 0</span> <span class="badge">GRID SQLite v0.6.0</span></h1>
   </div>
   <div class="controls" style="margin:0;">
     <label for="oppSelect" style="font-size:0.82rem;color:var(--muted);">Scout:</label>
@@ -191,6 +192,7 @@ INDEX_HTML = """<!doctype html>
       <option value="red">Red Won Map</option>
     </select>
     <button id="btnAdvance" disabled>Advance Game</button>
+    <button id="btnSimSeries">Simulate Bo5</button>
     <button id="btnBrief">Export Brief</button>
     <button id="btnDownloadBrief">Download .md</button>
     <button id="btnReset">Reset Series</button>
@@ -240,6 +242,11 @@ INDEX_HTML = """<!doctype html>
     <div id="completedWrap" style="margin-top:12px;display:none;">
       <strong style="font-size:0.84rem;">Completed Maps in Series</strong>
       <div id="completedList" style="font-size:0.78rem;color:var(--muted);margin-top:4px;"></div>
+    </div>
+
+    <div id="seriesSimWrap" style="margin-top:12px;display:none;">
+      <strong style="font-size:0.84rem;">Remaining Series Fearless Simulation (Read-Only Projection)</strong>
+      <div id="seriesSimList" style="font-size:0.78rem;color:var(--muted);margin-top:4px;"></div>
     </div>
 
     <div style="margin-top:14px;">
@@ -561,6 +568,16 @@ async function init() {
     document.getElementById("winnerSelect").value = "";
     await refreshAll();
   });
+  document.getElementById("btnSimSeries").addEventListener("click", async () => {
+    const sim = await api("/api/draft/simulate-series", { opp: currentOpp });
+    const wrap = document.getElementById("seriesSimWrap");
+    const list = document.getElementById("seriesSimList");
+    wrap.style.display = "block";
+    list.innerHTML = (sim.projected_games || []).map(g => {
+      const pTxt = (g.opponent_pinches || []).map(p => `${escHtml(p.role.toUpperCase())}:${p.remaining}`).join(", ") || "no pinch";
+      return `<div><strong>Map ${g.game} [${escHtml(g.projected_winner.toUpperCase())} ${g.blue_win_prob.toFixed(1)}%/${g.red_win_prob.toFixed(1)}%]:</strong> Blue (${escHtml(g.blue_picks.join(", "))}) vs Red (${escHtml(g.red_picks.join(", "))}) &middot; Locked=${g.post_game_locked_count} (${escHtml(pTxt)})</div>`;
+    }).join("");
+  });
   document.getElementById("btnBrief").addEventListener("click", async () => {
     const res = await api(`/api/export/brief?opp=${encodeURIComponent(currentOpp)}`);
     document.getElementById("briefWrap").style.display = "block";
@@ -734,7 +751,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                     {
                         "ok": True,
                         "service": "fearless-coach",
-                        "version": "0.5.0",
+                        "version": "0.6.0",
                         "catalog_size": len(CHAMPION_CATALOG),
                     },
                 )
@@ -843,7 +860,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                 self._send_json(
                     HTTPStatus.OK,
                     {
-                        "version": "0.5.0",
+                        "version": "0.6.0",
                         "draft": draft_dict,
                         "comp_profiles": {
                             "blue": analyze_comp_profile(blue_picks),
@@ -942,6 +959,18 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                         next_game = app.series.advance_game(winner_side=winner_side)
                         draft_dict = app.series.to_dict()
                     self._send_json(HTTPStatus.OK, {"current_game": next_game, "draft": draft_dict})
+                    return
+                if parsed.path == "/api/draft/simulate-series":
+                    opp = str(body.get("opp") or "apex-horizon")
+                    with app._lock:
+                        blue_id = app.series.blue_team_id
+                        default_unswapped = blue_id == "c9-vanguard" and app.series.red_team_id == "apex-horizon"
+                        red_id = opp if (opp and opp != blue_id and default_unswapped) else app.series.red_team_id
+                        blue_pool = app.store.get_team_champion_pool(blue_id)
+                        red_pool = app.store.get_team_champion_pool(red_id)
+                        scout_pool = app.store.get_team_champion_pool(opp)
+                        sim = simulate_series_drafts(app.series, blue_pool=blue_pool, red_pool=red_pool, scout_pool=scout_pool)
+                    self._send_json(HTTPStatus.OK, sim)
                     return
                 if parsed.path == "/api/draft/reset":
                     opp = str(body.get("opp") or "apex-horizon")

@@ -23,6 +23,7 @@ from src.fearless_engine import (
     export_scouting_brief,
     preview_fearless_impact,
     recommend_next_actions,
+    simulate_series_drafts,
     solve_role_coverage,
 )
 from src.grid_ingest import GridScoutingStore, classify_rift_zone, generate_sample_series_jsonl
@@ -219,8 +220,8 @@ def test_v02_endpoints_undo_grid_ingest_brief_and_metrics() -> None:
     base = f"http://127.0.0.1:{port}"
     try:
         health = json.loads(urllib.request.urlopen(f"{base}/healthz", timeout=5).read())
-        assert health["ok"] is True and health["version"] == "0.5.0"
-        assert health["catalog_size"] >= 68
+        assert health["ok"] is True and health["version"] == "0.6.0"
+        assert health["catalog_size"] >= 72
 
         # Auto-step then undo via POST /api/draft/undo.
         req_step = urllib.request.Request(
@@ -502,9 +503,9 @@ def test_concurrent_http_burst_and_v04_endpoints() -> None:
         dup_res = json.loads(urllib.request.urlopen(dup_req, timeout=5).read())
         assert "skipped_duplicates" in dup_res["summary"]
 
-        # GET /api/export/series returns complete v0.5.0 JSON snapshot.
+        # GET /api/export/series returns complete v0.6.0 JSON snapshot.
         exp = json.loads(urllib.request.urlopen(f"{base}/api/export/series", timeout=5).read())
-        assert exp["version"] == "0.5.0" and exp["catalog_size"] >= 68
+        assert exp["version"] == "0.6.0" and exp["catalog_size"] >= 72
 
         # 20-thread concurrent HTTP burst across reads and writes must succeed cleanly.
         def worker(idx: int) -> int:
@@ -589,6 +590,60 @@ def test_auto_game_next_game_forecast_and_security_headers() -> None:
         with pytest.raises(urllib.error.HTTPError) as chunk_err:
             urllib.request.urlopen(chunk_req, timeout=5)
         assert chunk_err.value.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        app.store.close()
+
+
+def test_catalog_integrity_ban_open_roles_and_series_simulation() -> None:
+    # Every synergy/counter target across all 72 champions must resolve cleanly inside CHAMPION_CATALOG.
+    assert len(CHAMPION_CATALOG) >= 72
+    for champ_name, meta in CHAMPION_CATALOG.items():
+        for syn in meta.synergies:
+            assert syn in CHAMPION_CATALOG, f"{champ_name} synergy {syn!r} missing from CHAMPION_CATALOG"
+        for cnt in meta.counters:
+            assert cnt in CHAMPION_CATALOG, f"{champ_name} counter {cnt!r} missing from CHAMPION_CATALOG"
+
+    # Phase 2 ban must penalize already-filled opponent roles and favor open opponent roles.
+    series = FearlessSeriesState(best_of=5)
+    for slot, side, action in DRAFT_SEQUENCE[:6]:
+        series.apply_action(side, action, series.available_champions()[-1])
+    series.apply_action("blue", "pick", "Ornn")
+    series.apply_action("red", "pick", "K'Sante")
+    series.apply_action("red", "pick", "Vi")
+    series.apply_action("blue", "pick", "Azir")
+    series.apply_action("blue", "pick", "Kai'Sa")
+    series.apply_action("red", "pick", "Orianna")
+    # Next turn is B7 (red ban) — Blue already filled top, mid, bot (open: jungle, support).
+    assert series.current_turn == ("B7", "red", "ban")
+    recs = recommend_next_actions(series, opponent_pool={}, top_k=len(CHAMPION_CATALOG))
+    assert all(r["roles"] != ["top"] for r in recs[:10])
+    top_only = next(r for r in recs if r["roles"] == ["top"])
+    sup_only = next(r for r in recs if r["roles"] == ["support"])
+    assert top_only["breakdown"]["opp_role_fit"] < 0
+    assert sup_only["breakdown"]["opp_role_fit"] > 0
+
+    # POST /api/draft/simulate-series projects all 5 maps without mutating live series state.
+    server, app = create_server("127.0.0.1", 0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        sim_req = urllib.request.Request(
+            f"{base}/api/draft/simulate-series",
+            data=json.dumps({"opp": "apex-horizon"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        sim = json.loads(urllib.request.urlopen(sim_req, timeout=5).read())
+        assert len(sim["projected_games"]) == 5
+        assert sim["final_locked_count"] == 50
+        assert sim["available_in_final_draft"] == len(CHAMPION_CATALOG) - 50
+        # Live state remains untouched at Game 1 step 0.
+        st = json.loads(urllib.request.urlopen(f"{base}/api/state?opp=apex-horizon", timeout=5).read())
+        assert st["draft"]["current_game"] == 1 and st["draft"]["step_index"] == 0
     finally:
         server.shutdown()
         server.server_close()

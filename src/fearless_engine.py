@@ -117,6 +117,10 @@ CHAMPION_CATALOG: dict[str, ChampionMeta] = {
     "Pantheon": ChampionMeta("Pantheon", ("top", "jungle", "support"), "AD", ("pick", "roam"), 8.3, counters=("Azir",), synergies=("Taliyah", "Kai'Sa")),
     "Thresh": ChampionMeta("Thresh", ("support",), "AP", ("pick", "disengage"), 8.4, counters=("Leona", "Nautilus"), synergies=("Aphelios", "Kalista", "Jhin")),
     "Bard": ChampionMeta("Bard", ("support",), "AP", ("roam", "engage"), 8.2, counters=("Braum",), synergies=("Caitlyn", "Ezreal")),
+    "Amumu": ChampionMeta("Amumu", ("jungle", "support"), "AP", ("frontline", "engage", "aoe"), 8.1, counters=("Viego",), synergies=("Miss Fortune", "Orianna", "Rumble")),
+    "Yasuo": ChampionMeta("Yasuo", ("mid", "top"), "AD", ("skirmish", "dive", "scaling"), 8.2, counters=("Hwei", "Syndra"), synergies=("Gragas", "Sejuani", "Alistar", "Rell")),
+    "Aphelios": ChampionMeta("Aphelios", ("bot",), "AD", ("scaling", "teamfight"), 8.4, counters=("Jhin",), synergies=("Thresh", "Braum", "Renata Glasc")),
+    "Yuumi": ChampionMeta("Yuumi", ("support",), "AP", ("scaling", "utility"), 7.7, counters=(), synergies=("Zeri", "Lucian", "Ezreal")),
 }
 
 
@@ -609,11 +613,12 @@ def recommend_next_actions(
             wr = float(e.get("win_rate", 0.5))
             ally_comfort[c] = max(ally_comfort.get(c, 0.0), min(0.9, 0.35 * picks_n * (0.8 + 0.4 * wr)))
 
-    # Inspect ally composition gaps (frontline / AP / AD) and exact open roles.
+    # Inspect ally and opponent composition gaps (frontline / AP / AD) and exact open roles.
     ally_ap = sum(1 for c in ally_picks if CHAMPION_CATALOG[c].damage_type == "AP")
     ally_ad = sum(1 for c in ally_picks if CHAMPION_CATALOG[c].damage_type == "AD")
     ally_frontline = sum(1 for c in ally_picks if "frontline" in CHAMPION_CATALOG[c].tags)
     ally_open_roles = set(solve_role_coverage(ally_picks)["open_roles"])
+    opp_open_roles = set(solve_role_coverage(opp_picks)["open_roles"]) if opp_picks else set(ROLES_ORDER)
 
     recommendations: list[dict[str, Any]] = []
     for champ_name in state.available_champions():
@@ -623,6 +628,7 @@ def recommend_next_actions(
 
         # Pool-squeeze score: high if taking/banning this champion pinches a shallow opponent role.
         squeeze = 0.0
+        series_pinch = 0.0
         squeeze_targets: list[str] = []
         if comfort_hits > 0:
             squeeze += min(2.6, 0.9 * comfort_hits)
@@ -631,14 +637,24 @@ def recommend_next_actions(
                 if rem <= 2:
                     squeeze += 1.6  # Pinch multiplier!
                     squeeze_targets.append(f"{role}({rem} left)")
+                    if action_type == "pick" and rem == 2:
+                        series_pinch = max(series_pinch, 0.85)
                 elif role in opp_pool and any(e["champion"] == champ_name for e in opp_pool[role]):
                     squeeze_targets.append(f"{role}({rem} left)")
+                    if action_type == "pick" and rem == 3:
+                        series_pinch = max(series_pinch, 0.65)
 
         synergy = sum(0.65 for ally in ally_picks if ally in meta.synergies or champ_name in CHAMPION_CATALOG[ally].synergies)
         counter = sum(0.75 for opp in opp_picks if opp in meta.counters)
 
         comp_fit = 0.0
         role_fit = 0.0
+        opp_role_fit = 0.0
+        if action_type == "ban" and opp_picks:
+            if any(r in opp_open_roles for r in meta.roles):
+                opp_role_fit = 1.15
+            else:
+                opp_role_fit = -2.0
         if action_type == "pick":
             if ally_frontline == 0 and "frontline" in meta.tags:
                 comp_fit += 0.65
@@ -646,6 +662,10 @@ def recommend_next_actions(
                 comp_fit += 0.55
             elif ally_ad >= 2 and meta.damage_type == "AP":
                 comp_fit += 0.55
+            if ally_ap >= 3 and meta.damage_type == "AP":
+                comp_fit -= 0.85
+            elif ally_ad >= 3 and meta.damage_type == "AD":
+                comp_fit -= 0.85
             if ally_open_roles:
                 if any(r in ally_open_roles for r in meta.roles):
                     role_fit += 0.70
@@ -653,19 +673,29 @@ def recommend_next_actions(
                     role_fit -= 1.25
 
         if action_type == "ban":
-            # Bans prioritize opponent comfort + meta power + counter threat to our existing picks.
+            # Bans prioritize opponent comfort + open-role relevance + meta power + counter threat to our existing picks.
             threat_to_us = sum(0.8 for ally in ally_picks if ally in meta.counters)
-            score = meta.base_power * 0.65 + squeeze * 1.35 + flex_bonus * 0.6 + threat_to_us
+            score = meta.base_power * 0.65 + squeeze * 1.35 + flex_bonus * 0.6 + threat_to_us + opp_role_fit
             reason = (
-                f"Pool squeeze +{squeeze:.2f} (comfort={comfort_hits:.1f}), flex={len(meta.roles)} roles"
+                f"Pool squeeze +{squeeze:.2f} (comfort={comfort_hits:.1f}), opp-role {opp_role_fit:+.2f}, flex={len(meta.roles)} roles"
                 if squeeze > 0
-                else f"High priority meta denial ({meta.base_power:.1f})"
+                else f"Meta denial ({meta.base_power:.1f}), opp-role {opp_role_fit:+.2f}"
             )
         else:
-            # Picks balance base power, flex ambiguity (strong early), synergy/counters, role fit, ally comfort, and squeeze denial.
+            # Picks balance base power, flex ambiguity, synergy/counters, role fit, ally comfort, and series Fearless lockouts.
             early_flex = flex_bonus * (1.2 if len(ally_picks) < 3 else 0.45)
             comfort_bonus = ally_comfort.get(champ_name, 0.0)
-            score = meta.base_power + early_flex + squeeze * 0.85 + synergy + counter + comp_fit + role_fit + comfort_bonus
+            score = (
+                meta.base_power
+                + early_flex
+                + squeeze * 0.85
+                + series_pinch
+                + synergy
+                + counter
+                + comp_fit
+                + role_fit
+                + comfort_bonus
+            )
             reason = (
                 f"Flex({','.join(meta.roles)}) + squeeze {squeeze:.2f} + syn/cnt {synergy + counter:.2f} + role {role_fit:+.2f}"
             )
@@ -681,6 +711,8 @@ def recommend_next_actions(
                     "base_power": round(meta.base_power, 2),
                     "flex_bonus": round(flex_bonus, 2),
                     "pool_squeeze": round(squeeze, 2),
+                    "series_pinch": round(series_pinch, 2),
+                    "opp_role_fit": round(opp_role_fit, 2),
                     "synergy": round(synergy, 2),
                     "counter": round(counter, 2),
                     "comp_fit": round(comp_fit, 2),
@@ -693,6 +725,79 @@ def recommend_next_actions(
 
     recommendations.sort(key=lambda r: (-r["score"], r["champion"]))
     return recommendations[:top_k]
+
+
+def simulate_series_drafts(
+    state: FearlessSeriesState,
+    blue_pool: dict[str, list[dict[str, Any]]] | None = None,
+    red_pool: dict[str, list[dict[str, Any]]] | None = None,
+    scout_pool: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Deterministically project remaining maps in the Bo3/Bo5 series without mutating `state`."""
+    sim = FearlessSeriesState(
+        best_of=state.best_of,
+        blue_team=state.blue_team,
+        red_team=state.red_team,
+        blue_team_id=state.blue_team_id,
+        red_team_id=state.red_team_id,
+        current_game=state.current_game,
+        series_locked_picks=list(state.series_locked_picks),
+        completed_games=[dict(g) for g in state.completed_games],
+        current_bans={k: list(v) for k, v in state.current_bans.items()},
+        current_picks={k: list(v) for k, v in state.current_picks.items()},
+        history=[dict(h) for h in state.history],
+    )
+    b_pool = blue_pool or {}
+    r_pool = red_pool or {}
+    target_pool = scout_pool if scout_pool is not None else r_pool
+    projected_games: list[dict[str, Any]] = []
+
+    while True:
+        while not sim.is_game_draft_complete:
+            turn = sim.current_turn
+            assert turn is not None
+            _, side, _ = turn
+            opp_pool = r_pool if side == "blue" else b_pool
+            own_pool = b_pool if side == "blue" else r_pool
+            recs = recommend_next_actions(sim, opponent_pool=opp_pool, top_k=1, ally_pool=own_pool)
+            sim.apply_action(turn[1], turn[2], recs[0]["champion"])
+
+        blue_picks = list(sim.current_picks["blue"])
+        red_picks = list(sim.current_picks["red"])
+        matchup = evaluate_draft_matchup(blue_picks, red_picks)
+        winner = "blue" if matchup["blue_win_prob"] >= 50.0 else "red"
+        next_locked = set(sim.series_locked_picks) | set(blue_picks) | set(red_picks)
+        pinched = analyze_pool_pinches(target_pool, next_locked)
+        projected_games.append(
+            {
+                "game": sim.current_game,
+                "blue_picks": blue_picks,
+                "red_picks": red_picks,
+                "blue_win_prob": matchup["blue_win_prob"],
+                "red_win_prob": matchup["red_win_prob"],
+                "projected_winner": winner,
+                "post_game_locked_count": len(next_locked),
+                "opponent_pinches": [
+                    {
+                        "role": p["role"],
+                        "remaining": len(p["remaining_comfort"]),
+                        "severity": p["severity"],
+                    }
+                    for p in pinched
+                ],
+            }
+        )
+        if sim.current_game >= sim.max_games:
+            break
+        sim.advance_game(winner_side=winner)
+
+    return {
+        "best_of": sim.best_of,
+        "starting_game": state.current_game,
+        "projected_games": projected_games,
+        "final_locked_count": projected_games[-1]["post_game_locked_count"] if projected_games else len(state.series_locked_picks),
+        "available_in_final_draft": len(CHAMPION_CATALOG) - (projected_games[-1]["post_game_locked_count"] if projected_games else len(state.series_locked_picks)),
+    }
 
 
 def export_scouting_brief(
