@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import gzip
 import io
 import json
+import math
 from pathlib import Path
 import sqlite3
 import threading
@@ -18,6 +19,14 @@ from typing import Any, Iterable
 
 
 RIFT_MAX_COORD = 15000.0
+
+
+def _clamp_rift_coord(raw: Any, default: float = 7500.0) -> float:
+    """Validate and clamp a Summoner's Rift coordinate to [0, RIFT_MAX_COORD]."""
+    val = default if raw is None else float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite Summoner's Rift coordinate: {raw!r}")
+    return max(0.0, min(RIFT_MAX_COORD, val))
 
 
 def classify_rift_zone(x: float, y: float) -> str:
@@ -183,6 +192,8 @@ class GridScoutingStore:
             if not stripped:
                 continue
             envelope = json.loads(stripped)
+            if not isinstance(envelope, dict):
+                raise ValueError("Each GRID JSONL line must be a JSON object.")
             series_id = str(envelope.get("seriesId") or "series-unknown")
             seq = int(envelope.get("sequenceNumber") or 0)
             series_state = envelope.get("seriesState") or {}
@@ -279,8 +290,8 @@ class GridScoutingStore:
                         )
                 elif ev_type == "player-position-sampled":
                     pos = target.get("position") or {}
-                    x = float(pos.get("x", 7500.0))
-                    y = float(pos.get("y", 7500.0))
+                    x = _clamp_rift_coord(pos.get("x"), 7500.0)
+                    y = _clamp_rift_coord(pos.get("y"), 7500.0)
                     zone = classify_rift_zone(x, y)
                     cur.execute(
                         """
@@ -327,8 +338,8 @@ class GridScoutingStore:
                             pos = pl.get("position")
                             if not pos:
                                 continue
-                            x = float(pos.get("x", 7500.0))
-                            y = float(pos.get("y", 7500.0))
+                            x = _clamp_rift_coord(pos.get("x"), 7500.0)
+                            y = _clamp_rift_coord(pos.get("y"), 7500.0)
                             cur.execute(
                                 """
                                 INSERT OR IGNORE INTO spatial_samples
@@ -558,6 +569,7 @@ class GridScoutingStore:
                 "first_dragon_rate": first_obj_rate("team-slain-dragon"),
                 "first_voidgrub_rate": first_obj_rate("team-slain-voidgrub"),
                 "first_herald_rate": first_obj_rate("team-slain-herald"),
+                "first_baron_rate": first_obj_rate("team-slain-baron"),
                 "first_tower_rate": first_obj_rate("player-destroyed-tower"),
                 "early_jungle_proximity": {
                     "top_pct": round(zone_counts["top"] * 100.0 / lane_total, 1),

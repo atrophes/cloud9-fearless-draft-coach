@@ -220,7 +220,7 @@ def test_v02_endpoints_undo_grid_ingest_brief_and_metrics() -> None:
     base = f"http://127.0.0.1:{port}"
     try:
         health = json.loads(urllib.request.urlopen(f"{base}/healthz", timeout=5).read())
-        assert health["ok"] is True and health["version"] == "0.6.0"
+        assert health["ok"] is True and health["version"] == "0.7.0"
         assert health["catalog_size"] >= 72
 
         # Auto-step then undo via POST /api/draft/undo.
@@ -503,9 +503,9 @@ def test_concurrent_http_burst_and_v04_endpoints() -> None:
         dup_res = json.loads(urllib.request.urlopen(dup_req, timeout=5).read())
         assert "skipped_duplicates" in dup_res["summary"]
 
-        # GET /api/export/series returns complete v0.6.0 JSON snapshot.
+        # GET /api/export/series returns complete v0.7.0 JSON snapshot.
         exp = json.loads(urllib.request.urlopen(f"{base}/api/export/series", timeout=5).read())
-        assert exp["version"] == "0.6.0" and exp["catalog_size"] >= 72
+        assert exp["version"] == "0.7.0" and exp["catalog_size"] >= 72
 
         # 20-thread concurrent HTTP burst across reads and writes must succeed cleanly.
         def worker(idx: int) -> int:
@@ -644,6 +644,125 @@ def test_catalog_integrity_ban_open_roles_and_series_simulation() -> None:
         # Live state remains untouched at Game 1 step 0.
         st = json.loads(urllib.request.urlopen(f"{base}/api/state?opp=apex-horizon", timeout=5).read())
         assert st["draft"]["current_game"] == 1 and st["draft"]["step_index"] == 0
+        assert "projected_series_score" in sim
+        assert sim["projected_series_winner"] in ("blue", "red")
+        assert sim["clinch_game"] in (3, 4, 5)
+    finally:
+        server.shutdown()
+        server.server_close()
+        app.store.close()
+
+
+def test_v07_flex_role_fit_ban_synergy_seed_locks_and_grid_clamping() -> None:
+    # 1. Exact bipartite flex shifting: Rumble (top/mid) + Taliyah (mid/jungle) allow Azir (mid) cleanly!
+    series = FearlessSeriesState(best_of=5)
+    for _, side, action in DRAFT_SEQUENCE[:6]:
+        series.apply_action(side, action, series.available_champions()[-1])
+    series.apply_action("blue", "pick", "Rumble")
+    series.apply_action("red", "pick", "K'Sante")
+    series.apply_action("red", "pick", "Vi")
+    series.apply_action("blue", "pick", "Taliyah")
+    # P5 is blue pick: Azir is mid-only, yet Rumble->top + Taliyah->jungle + Azir->mid fits with zero clash.
+    recs = recommend_next_actions(series, opponent_pool={}, top_k=len(CHAMPION_CATALOG))
+    azir_rec = next(r for r in recs if r["champion"] == "Azir")
+    assert azir_rec["breakdown"]["role_fit"] > 0
+
+    # 2. Ban synergy denial: when Red has Xayah, banning Rakan gets a positive opp_synergy bonus.
+    series_ban = FearlessSeriesState(best_of=5)
+    for _, side, action in DRAFT_SEQUENCE[:6]:
+        series_ban.apply_action(side, action, series_ban.available_champions()[-1])
+    series_ban.apply_action("blue", "pick", "Ornn")
+    series_ban.apply_action("red", "pick", "Xayah")
+    series_ban.apply_action("red", "pick", "Vi")
+    series_ban.apply_action("blue", "pick", "Azir")
+    series_ban.apply_action("blue", "pick", "Kai'Sa")
+    series_ban.apply_action("red", "pick", "Orianna")
+    # B7 is red ban; advance to B8 (blue ban) to test denying Red's Rakan synergy.
+    series_ban.apply_action("red", "ban", "Alistar")
+    assert series_ban.current_turn == ("B8", "blue", "ban")
+    ban_recs = recommend_next_actions(series_ban, opponent_pool={}, top_k=len(CHAMPION_CATALOG))
+    rakan_ban = next(r for r in ban_recs if r["champion"] == "Rakan")
+    assert rakan_ban["breakdown"]["opp_synergy"] > 0
+
+    # 3. Spatial coordinate clamping & first_baron_rate in GridScoutingStore.
+    store = GridScoutingStore(":memory:")
+    sample_with_oob = json.dumps(
+        {
+            "seriesId": "oob-1",
+            "sequenceNumber": 1,
+            "seriesState": {
+                "includesFullState": True,
+                "teams": [{"id": "t1", "name": "Team One"}, {"id": "t2", "name": "Team Two"}],
+                "games": [{"number": 1, "winnerTeamId": "t1"}],
+            },
+            "events": [
+                {
+                    "type": "team-slain-baron",
+                    "gameNumber": 1,
+                    "gameClockSec": 1350,
+                    "actor": {"teamId": "t1", "side": "blue"},
+                    "target": {"name": "Baron Nashor"},
+                },
+                {
+                    "type": "player-position-sampled",
+                    "gameNumber": 1,
+                    "gameClockSec": 200,
+                    "actor": {"teamId": "t1", "side": "blue", "playerId": "p1", "role": "jungle"},
+                    "target": {"position": {"x": -500, "y": 99999}},
+                },
+            ],
+        }
+    )
+    store.ingest_jsonl_lines([sample_with_oob])
+    macro = store.get_team_macro_profile("t1")
+    assert macro["first_baron_rate"] == 1.0
+    assert macro["sample_points"][0]["x"] == 0.0
+    assert macro["sample_points"][0]["y"] == 15000.0
+    store.close()
+
+    # 4. HTTP endpoints: POST /api/draft/seed-locks, strict best_of validation, download=1, non-dict JSONL 400.
+    server, app = create_server("127.0.0.1", 0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        seed_req = urllib.request.Request(
+            f"{base}/api/draft/seed-locks",
+            data=json.dumps({"champions": ["Azir", "Vi", "K'Sante"], "current_game": 3}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        seeded = json.loads(urllib.request.urlopen(seed_req, timeout=5).read())
+        assert seeded["draft"]["current_game"] == 3
+        assert seeded["draft"]["locked_count"] == 3
+
+        # Boolean or unsupported best_of must fail with 400.
+        for bad_bo in (True, 4, 7):
+            bad_req = urllib.request.Request(
+                f"{base}/api/draft/reset",
+                data=json.dumps({"best_of": bad_bo}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as bo_err:
+                urllib.request.urlopen(bad_req, timeout=5)
+            assert bo_err.value.code == 400
+
+        # Non-object JSONL line must return 400.
+        arr_ingest = urllib.request.Request(
+            f"{base}/api/grid/ingest",
+            data=json.dumps({"jsonl": "[1, 2, 3]"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as arr_err:
+            urllib.request.urlopen(arr_ingest, timeout=5)
+        assert arr_err.value.code == 400
+
+        # Series JSON download attachment header.
+        dl_resp = urllib.request.urlopen(f"{base}/api/export/series?download=1", timeout=5)
+        assert "fearlesscoach-series.json" in (dl_resp.headers.get("Content-Disposition") or "")
     finally:
         server.shutdown()
         server.server_close()

@@ -250,6 +250,51 @@ class FearlessSeriesState:
             side_list.remove(last["champion"])
         return last
 
+    def seed_series_locks(
+        self,
+        champions: list[str],
+        current_game: int | None = None,
+    ) -> list[str]:
+        """Seed prior-game Fearless lockouts (e.g., tuning into Map 3/4/5 mid-series)."""
+        if not isinstance(champions, list) or not all(isinstance(c, str) for c in champions):
+            raise DraftError("invalid_champions", "Field 'champions' must be a list of champion names.")
+        if current_game is not None:
+            if isinstance(current_game, bool) or not isinstance(current_game, int):
+                raise DraftError("invalid_game", "Field 'current_game' must be an integer.")
+            if current_game < 1 or current_game > self.max_games:
+                raise DraftError(
+                    "invalid_game",
+                    f"current_game must be between 1 and {self.max_games} for Bo{self.best_of}.",
+                )
+            if self.step_index > 0 and current_game != self.current_game:
+                raise DraftError(
+                    "cannot_change_game_mid_draft",
+                    "Cannot change current_game mid-draft; reset or undo current game steps first.",
+                )
+
+        active = (
+            set(self.current_bans["blue"])
+            | set(self.current_bans["red"])
+            | set(self.current_picks["blue"])
+            | set(self.current_picks["red"])
+        )
+        added: list[str] = []
+        for champ in champions:
+            if champ not in CHAMPION_CATALOG:
+                raise DraftError("unknown_champion", f"Unknown champion: {champ}")
+            if champ in active:
+                raise DraftError(
+                    "already_in_current_game",
+                    f"{champ} is already banned or picked in Game {self.current_game}.",
+                )
+        for champ in champions:
+            if champ not in self.series_locked_picks and champ not in added:
+                self.series_locked_picks.append(champ)
+                added.append(champ)
+        if current_game is not None:
+            self.current_game = current_game
+        return added
+
     def swap_sides(self) -> dict[str, str]:
         """Swap Blue and Red side assignments at the start of a game before any ban/pick."""
         if self.step_index > 0:
@@ -613,12 +658,15 @@ def recommend_next_actions(
             wr = float(e.get("win_rate", 0.5))
             ally_comfort[c] = max(ally_comfort.get(c, 0.0), min(0.9, 0.35 * picks_n * (0.8 + 0.4 * wr)))
 
-    # Inspect ally and opponent composition gaps (frontline / AP / AD) and exact open roles.
+    # Inspect ally and opponent composition gaps (frontline / AP / AD) and exact bipartite role coverage.
     ally_ap = sum(1 for c in ally_picks if CHAMPION_CATALOG[c].damage_type == "AP")
     ally_ad = sum(1 for c in ally_picks if CHAMPION_CATALOG[c].damage_type == "AD")
     ally_frontline = sum(1 for c in ally_picks if "frontline" in CHAMPION_CATALOG[c].tags)
-    ally_open_roles = set(solve_role_coverage(ally_picks)["open_roles"])
-    opp_open_roles = set(solve_role_coverage(opp_picks)["open_roles"]) if opp_picks else set(ROLES_ORDER)
+    ally_cov_now = solve_role_coverage(ally_picks)
+    ally_open_roles = set(ally_cov_now["open_roles"])
+    ally_base_unassigned = len(ally_cov_now["unassigned"])
+    opp_cov_now = solve_role_coverage(opp_picks) if opp_picks else {"open_roles": list(ROLES_ORDER), "unassigned": []}
+    opp_base_unassigned = len(opp_cov_now["unassigned"])
 
     recommendations: list[dict[str, Any]] = []
     for champ_name in state.available_champions():
@@ -650,11 +698,17 @@ def recommend_next_actions(
         comp_fit = 0.0
         role_fit = 0.0
         opp_role_fit = 0.0
+        opp_synergy = 0.0
         if action_type == "ban" and opp_picks:
-            if any(r in opp_open_roles for r in meta.roles):
-                opp_role_fit = 1.15
-            else:
-                opp_role_fit = -2.0
+            if len(opp_picks) < 5:
+                opp_next_cov = solve_role_coverage(opp_picks + [champ_name])
+                if len(opp_next_cov["unassigned"]) == opp_base_unassigned:
+                    opp_role_fit = 1.15
+                else:
+                    opp_role_fit = -2.0
+            opp_synergy = sum(
+                0.55 for opp in opp_picks if opp in meta.synergies or champ_name in CHAMPION_CATALOG[opp].synergies
+            )
         if action_type == "pick":
             if ally_frontline == 0 and "frontline" in meta.tags:
                 comp_fit += 0.65
@@ -666,20 +720,28 @@ def recommend_next_actions(
                 comp_fit -= 0.85
             elif ally_ad >= 3 and meta.damage_type == "AD":
                 comp_fit -= 0.85
-            if ally_open_roles:
-                if any(r in ally_open_roles for r in meta.roles):
-                    role_fit += 0.70
+            if len(ally_picks) < 5:
+                ally_next_cov = solve_role_coverage(ally_picks + [champ_name])
+                if len(ally_next_cov["unassigned"]) == ally_base_unassigned:
+                    role_fit += 0.70 + (0.10 if meta.roles[0] in ally_open_roles else 0.0)
                 else:
                     role_fit -= 1.25
 
         if action_type == "ban":
-            # Bans prioritize opponent comfort + open-role relevance + meta power + counter threat to our existing picks.
+            # Bans prioritize opponent comfort + open-role relevance + synergy denial + meta power + counter threat.
             threat_to_us = sum(0.8 for ally in ally_picks if ally in meta.counters)
-            score = meta.base_power * 0.65 + squeeze * 1.35 + flex_bonus * 0.6 + threat_to_us + opp_role_fit
+            score = (
+                meta.base_power * 0.65
+                + squeeze * 1.35
+                + flex_bonus * 0.6
+                + threat_to_us
+                + opp_role_fit
+                + opp_synergy
+            )
             reason = (
-                f"Pool squeeze +{squeeze:.2f} (comfort={comfort_hits:.1f}), opp-role {opp_role_fit:+.2f}, flex={len(meta.roles)} roles"
+                f"Pool squeeze +{squeeze:.2f} (comfort={comfort_hits:.1f}), opp-role {opp_role_fit:+.2f}, syn-deny {opp_synergy:.2f}"
                 if squeeze > 0
-                else f"Meta denial ({meta.base_power:.1f}), opp-role {opp_role_fit:+.2f}"
+                else f"Meta denial ({meta.base_power:.1f}), opp-role {opp_role_fit:+.2f}, syn-deny {opp_synergy:.2f}"
             )
         else:
             # Picks balance base power, flex ambiguity, synergy/counters, role fit, ally comfort, and series Fearless lockouts.
@@ -713,6 +775,7 @@ def recommend_next_actions(
                     "pool_squeeze": round(squeeze, 2),
                     "series_pinch": round(series_pinch, 2),
                     "opp_role_fit": round(opp_role_fit, 2),
+                    "opp_synergy": round(opp_synergy, 2),
                     "synergy": round(synergy, 2),
                     "counter": round(counter, 2),
                     "comp_fit": round(comp_fit, 2),
@@ -751,6 +814,11 @@ def simulate_series_drafts(
     r_pool = red_pool or {}
     target_pool = scout_pool if scout_pool is not None else r_pool
     projected_games: list[dict[str, Any]] = []
+    score_now = state.series_score
+    sim_blue_wins = score_now["blue"]
+    sim_red_wins = score_now["red"]
+    wins_needed = (sim.best_of // 2) + 1
+    clinch_game: int | None = None
 
     while True:
         while not sim.is_game_draft_complete:
@@ -766,6 +834,12 @@ def simulate_series_drafts(
         red_picks = list(sim.current_picks["red"])
         matchup = evaluate_draft_matchup(blue_picks, red_picks)
         winner = "blue" if matchup["blue_win_prob"] >= 50.0 else "red"
+        if winner == "blue":
+            sim_blue_wins += 1
+        else:
+            sim_red_wins += 1
+        if clinch_game is None and (sim_blue_wins >= wins_needed or sim_red_wins >= wins_needed):
+            clinch_game = sim.current_game
         next_locked = set(sim.series_locked_picks) | set(blue_picks) | set(red_picks)
         pinched = analyze_pool_pinches(target_pool, next_locked)
         projected_games.append(
@@ -795,6 +869,9 @@ def simulate_series_drafts(
         "best_of": sim.best_of,
         "starting_game": state.current_game,
         "projected_games": projected_games,
+        "projected_series_score": {"blue": sim_blue_wins, "red": sim_red_wins},
+        "projected_series_winner": "blue" if sim_blue_wins >= sim_red_wins else "red",
+        "clinch_game": clinch_game,
         "final_locked_count": projected_games[-1]["post_game_locked_count"] if projected_games else len(state.series_locked_picks),
         "available_in_final_draft": len(CHAMPION_CATALOG) - (projected_games[-1]["post_game_locked_count"] if projected_games else len(state.series_locked_picks)),
     }

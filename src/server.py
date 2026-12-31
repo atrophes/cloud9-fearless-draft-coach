@@ -172,7 +172,7 @@ INDEX_HTML = """<!doctype html>
 <body>
 <header>
   <div>
-    <h1>FearlessCoach <span id="formatBadge" class="badge live">Bo5 Fearless Ready</span> <span id="scoreBadge" class="badge">Score 0 - 0</span> <span class="badge">GRID SQLite v0.6.0</span></h1>
+    <h1>FearlessCoach <span id="formatBadge" class="badge live">Bo5 Fearless Ready</span> <span id="scoreBadge" class="badge">Score 0 - 0</span> <span class="badge">GRID SQLite v0.7.0</span></h1>
   </div>
   <div class="controls" style="margin:0;">
     <label for="oppSelect" style="font-size:0.82rem;color:var(--muted);">Scout:</label>
@@ -192,9 +192,11 @@ INDEX_HTML = """<!doctype html>
       <option value="red">Red Won Map</option>
     </select>
     <button id="btnAdvance" disabled>Advance Game</button>
+    <button id="btnSeedMap3">Seed Map 3 Locks</button>
     <button id="btnSimSeries">Simulate Bo5</button>
     <button id="btnBrief">Export Brief</button>
     <button id="btnDownloadBrief">Download .md</button>
+    <button id="btnDownloadSeries">Download .json</button>
     <button id="btnReset">Reset Series</button>
   </div>
 </header>
@@ -231,6 +233,7 @@ INDEX_HTML = """<!doctype html>
         <div id="matchupBlueBar" class="matchup-blue" style="width:50%;"></div>
         <div id="matchupRedBar" class="matchup-red" style="width:50%;"></div>
       </div>
+      <div id="matchupFactors" style="font-size:0.74rem;color:var(--muted);margin-top:5px;">Base 0.00 vs 0.00 &middot; Syn 0.00 vs 0.00 &middot; Cnt 0.00 vs 0.00 &middot; Struct 0.00 vs 0.00</div>
     </div>
 
     <div style="margin-top:14px;">
@@ -430,6 +433,10 @@ async function refreshAll() {
   document.getElementById("matchupEdgeLbl").textContent = mu.edge_label;
   document.getElementById("matchupBlueBar").style.width = `${mu.blue_win_prob}%`;
   document.getElementById("matchupRedBar").style.width = `${mu.red_win_prob}%`;
+  const bf = mu.blue_factors || { base: 0, synergy: 0, counter: 0, structure: 0 };
+  const rf = mu.red_factors || { base: 0, synergy: 0, counter: 0, structure: 0 };
+  document.getElementById("matchupFactors").textContent =
+    `Base ${bf.base.toFixed(2)}/${rf.base.toFixed(2)} · Syn ${bf.synergy.toFixed(2)}/${rf.synergy.toFixed(2)} · Cnt ${bf.counter.toFixed(2)}/${rf.counter.toFixed(2)} · Struct ${bf.structure.toFixed(2)}/${rf.structure.toFixed(2)}`;
 
   document.getElementById("lockedCount").textContent = String(d.locked_count);
   renderPills(document.getElementById("lockedList"), d.series_locked_picks, "locked");
@@ -453,6 +460,7 @@ async function refreshAll() {
   document.getElementById("btnAutoGame").disabled = !turn;
   document.getElementById("btnUndo").disabled = (d.step_index || 0) === 0;
   document.getElementById("btnSwapSides").disabled = (d.step_index || 0) !== 0;
+  document.getElementById("btnSeedMap3").disabled = (d.step_index || 0) !== 0 || d.max_games < 3;
   document.getElementById("btnAdvance").disabled = !d.is_game_draft_complete || d.current_game >= d.max_games;
 
   const tbody = document.getElementById("recsBody");
@@ -475,8 +483,9 @@ async function refreshAll() {
   document.getElementById("kpiDrg").textContent = `${Math.round(m.first_dragon_rate * 100)}%`;
   document.getElementById("kpiGrub").textContent = `${Math.round(m.first_voidgrub_rate * 100)}%`;
   document.getElementById("kpiTwr").textContent = `${Math.round(m.first_tower_rate * 100)}%`;
+  const baronPct = Math.round((m.first_baron_rate || 0) * 100);
   document.getElementById("proxText").textContent =
-    `Top ${m.early_jungle_proximity.top_pct}% · Mid ${m.early_jungle_proximity.mid_pct}% · Bot ${m.early_jungle_proximity.bot_pct}% (${m.games_analyzed} games)`;
+    `Top ${m.early_jungle_proximity.top_pct}% · Mid ${m.early_jungle_proximity.mid_pct}% · Bot ${m.early_jungle_proximity.bot_pct}% (${m.games_analyzed} games, 1st Baron ${baronPct}%)`;
 
   const depthEl = document.getElementById("roleDepthGrid");
   depthEl.innerHTML = (scout.role_depth || []).map(rd => {
@@ -568,12 +577,28 @@ async function init() {
     document.getElementById("winnerSelect").value = "";
     await refreshAll();
   });
+  document.getElementById("btnSeedMap3").addEventListener("click", async () => {
+    await api("/api/draft/reset", { opp: currentOpp, best_of: currentBestOf });
+    await api("/api/draft/seed-locks", {
+      current_game: 3,
+      champions: [
+        "K'Sante", "Vi", "Azir", "Varus", "Nautilus",
+        "Rumble", "Sejuani", "Orianna", "Kai'Sa", "Rell",
+        "Aatrox", "Xin Zhao", "Taliyah", "Kalista", "Alistar",
+        "Renekton", "Wukong", "Ahri", "Jhin", "Leona"
+      ]
+    });
+    await refreshAll();
+  });
   document.getElementById("btnSimSeries").addEventListener("click", async () => {
     const sim = await api("/api/draft/simulate-series", { opp: currentOpp });
     const wrap = document.getElementById("seriesSimWrap");
     const list = document.getElementById("seriesSimList");
     wrap.style.display = "block";
-    list.innerHTML = (sim.projected_games || []).map(g => {
+    const sScore = sim.projected_series_score || { blue: 0, red: 0 };
+    const clinchTxt = sim.clinch_game ? ` · Clinched Game ${sim.clinch_game}` : "";
+    const summaryLine = `<div style="color:#e6edf7;margin-bottom:4px;"><strong>Projected Series:</strong> Blue ${sScore.blue} - ${sScore.red} Red (${escHtml((sim.projected_series_winner || "blue").toUpperCase())} series win${escHtml(clinchTxt)})</div>`;
+    list.innerHTML = summaryLine + (sim.projected_games || []).map(g => {
       const pTxt = (g.opponent_pinches || []).map(p => `${escHtml(p.role.toUpperCase())}:${p.remaining}`).join(", ") || "no pinch";
       return `<div><strong>Map ${g.game} [${escHtml(g.projected_winner.toUpperCase())} ${g.blue_win_prob.toFixed(1)}%/${g.red_win_prob.toFixed(1)}%]:</strong> Blue (${escHtml(g.blue_picks.join(", "))}) vs Red (${escHtml(g.red_picks.join(", "))}) &middot; Locked=${g.post_game_locked_count} (${escHtml(pTxt)})</div>`;
     }).join("");
@@ -585,6 +610,9 @@ async function init() {
   });
   document.getElementById("btnDownloadBrief").addEventListener("click", () => {
     window.location.href = `/api/export/brief?opp=${encodeURIComponent(currentOpp)}&format=md`;
+  });
+  document.getElementById("btnDownloadSeries").addEventListener("click", () => {
+    window.location.href = `/api/export/series?download=1`;
   });
   document.getElementById("btnReset").addEventListener("click", async () => {
     await api("/api/draft/reset", { opp: currentOpp, best_of: currentBestOf });
@@ -751,7 +779,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                     {
                         "ok": True,
                         "service": "fearless-coach",
-                        "version": "0.6.0",
+                        "version": "0.7.0",
                         "catalog_size": len(CHAMPION_CATALOG),
                     },
                 )
@@ -857,19 +885,27 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                     draft_dict = app.series.to_dict()
                     blue_picks = list(app.series.current_picks["blue"])
                     red_picks = list(app.series.current_picks["red"])
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "version": "0.6.0",
-                        "draft": draft_dict,
-                        "comp_profiles": {
-                            "blue": analyze_comp_profile(blue_picks),
-                            "red": analyze_comp_profile(red_picks),
-                        },
-                        "matchup": evaluate_draft_matchup(blue_picks, red_picks),
-                        "catalog_size": len(CHAMPION_CATALOG),
+                payload = {
+                    "version": "0.7.0",
+                    "draft": draft_dict,
+                    "comp_profiles": {
+                        "blue": analyze_comp_profile(blue_picks),
+                        "red": analyze_comp_profile(red_picks),
                     },
-                )
+                    "matchup": evaluate_draft_matchup(blue_picks, red_picks),
+                    "catalog_size": len(CHAMPION_CATALOG),
+                }
+                if qs.get("download", ["0"])[0] == "1":
+                    raw = json.dumps(payload, indent=2).encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self._send_security_headers()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="fearlesscoach-series.json"')
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self._send_json(HTTPStatus.OK, payload)
                 return
             if parsed.path == "/api/export/brief":
                 opp = qs.get("opp", ["apex-horizon"])[0]
@@ -972,10 +1008,22 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                         sim = simulate_series_drafts(app.series, blue_pool=blue_pool, red_pool=red_pool, scout_pool=scout_pool)
                     self._send_json(HTTPStatus.OK, sim)
                     return
+                if parsed.path == "/api/draft/seed-locks":
+                    champions = body.get("champions")
+                    raw_game = body.get("current_game")
+                    if raw_game is not None and (isinstance(raw_game, bool) or not isinstance(raw_game, int)):
+                        raise ValueError("Field 'current_game' must be an integer when provided.")
+                    with app._lock:
+                        added = app.series.seed_series_locks(champions, current_game=raw_game)
+                        draft_dict = app.series.to_dict()
+                    self._send_json(HTTPStatus.OK, {"seeded": added, "draft": draft_dict})
+                    return
                 if parsed.path == "/api/draft/reset":
                     opp = str(body.get("opp") or "apex-horizon")
-                    best_of = int(body.get("best_of") or 5)
-                    app.reset(opp_id=opp, best_of=best_of)
+                    raw_bo = body.get("best_of", 5)
+                    if isinstance(raw_bo, bool) or not isinstance(raw_bo, int) or raw_bo not in (3, 5):
+                        raise ValueError("Field 'best_of' must be 3 or 5.")
+                    app.reset(opp_id=opp, best_of=raw_bo)
                     with app._lock:
                         draft_dict = app.series.to_dict()
                     self._send_json(HTTPStatus.OK, {"draft": draft_dict})
