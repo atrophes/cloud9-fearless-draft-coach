@@ -541,6 +541,34 @@ def analyze_pool_pinches(
     return alerts
 
 
+def preview_fearless_impact(
+    state: FearlessSeriesState,
+    opponent_pool: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Forecast opponent role pinches for the next map if current picks lock series-wide."""
+    next_locked = set(state.series_locked_picks) | set(state.current_picks["blue"]) | set(state.current_picks["red"])
+    cur_locked = set(state.series_locked_picks)
+    forecast: list[dict[str, Any]] = []
+    for role in ROLES_ORDER:
+        entries = opponent_pool.get(role, [])
+        if not entries:
+            continue
+        rem_now = [e["champion"] for e in entries if e["champion"] not in cur_locked]
+        rem_next = [e["champion"] for e in entries if e["champion"] not in next_locked]
+        if len(rem_next) <= 2:
+            forecast.append(
+                {
+                    "role": role,
+                    "remaining_now": len(rem_now),
+                    "remaining_next_game": len(rem_next),
+                    "remaining_comfort": rem_next,
+                    "newly_pinched": len(rem_now) > 2 and len(rem_next) <= 2,
+                    "severity": "critical" if len(rem_next) <= 1 else "warning",
+                }
+            )
+    return forecast
+
+
 def recommend_next_actions(
     state: FearlessSeriesState,
     opponent_pool: dict[str, list[dict[str, Any]]] | None = None,
@@ -702,6 +730,12 @@ def export_scouting_brief(
         f"(AD {red_comp['damage']['AD']} / AP {red_comp['damage']['AP']} / Mixed {red_comp['damage']['Mixed']}, "
         f"Frontline {red_comp['frontline']}, Engage {red_comp['engage']}, Open Roles: {', '.join(red_comp['open_roles']) or 'Full'})",
     ]
+    if blue_comp["role_assignments"]:
+        b_roles = ", ".join(f"{r.upper()}: {c}" for r, c in blue_comp["role_assignments"].items())
+        lines.append(f"- **Blue Assigned Roles:** {b_roles}")
+    if red_comp["role_assignments"]:
+        r_roles = ", ".join(f"{r.upper()}: {c}" for r, c in red_comp["role_assignments"].items())
+        lines.append(f"- **Red Assigned Roles:** {r_roles}")
     if blue_comp["warnings"]:
         lines.append(f"- **Blue Comp Warnings:** {'; '.join(blue_comp['warnings'])}")
     if red_comp["warnings"]:

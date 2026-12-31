@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 
 from src.fearless_engine import (
     CHAMPION_CATALOG,
+    DRAFT_SEQUENCE,
     DraftError,
     FearlessSeriesState,
     analyze_comp_profile,
@@ -18,11 +19,17 @@ from src.fearless_engine import (
     build_role_depth_summary,
     evaluate_draft_matchup,
     export_scouting_brief,
+    preview_fearless_impact,
     recommend_next_actions,
 )
 from src.grid_ingest import GridScoutingStore, generate_sample_series_jsonl
 
 MAX_BODY_BYTES = 1_048_576
+SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+)
 
 
 class PayloadTooLargeError(ValueError):
@@ -147,13 +154,24 @@ INDEX_HTML = """<!doctype html>
   .depth-cell.warning { border-color: #b45309; background: #22190d; }
   .depth-cell.critical { border-color: #b91c1c; background: #2a1215; }
   .target-bans { font-size: 0.78rem; color: var(--muted); margin: 6px 0 8px; }
+  .turn-strip { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 4px; margin: 8px 0 10px; }
+  @media (max-width: 640px) { .turn-strip { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
+  .turn-slot {
+    font-size: 0.68rem; text-align: center; padding: 3px 2px; border-radius: 5px;
+    border: 1px solid var(--border); background: #0d1422; color: var(--muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .turn-slot.active { border-color: var(--gold); color: #fde68a; background: #261d0e; font-weight: 700; }
+  .turn-slot.done-blue { border-color: #1d4ed8; color: #93c5fd; background: #102042; }
+  .turn-slot.done-red { border-color: #b91c1c; color: #fca5a5; background: #2d1419; }
+  .forecast-strip { font-size: 0.77rem; color: var(--muted); margin-top: 6px; }
   svg { width: 100%; max-width: 240px; height: auto; border: 1px solid var(--border); border-radius: 8px; background: #0a1220; }
 </style>
 </head>
 <body>
 <header>
   <div>
-    <h1>FearlessCoach <span id="formatBadge" class="badge live">Bo5 Fearless Ready</span> <span id="scoreBadge" class="badge">Score 0 - 0</span> <span class="badge">GRID SQLite v0.4.0</span></h1>
+    <h1>FearlessCoach <span id="formatBadge" class="badge live">Bo5 Fearless Ready</span> <span id="scoreBadge" class="badge">Score 0 - 0</span> <span class="badge">GRID SQLite v0.5.0</span></h1>
   </div>
   <div class="controls" style="margin:0;">
     <label for="oppSelect" style="font-size:0.82rem;color:var(--muted);">Scout:</label>
@@ -164,6 +182,7 @@ INDEX_HTML = """<!doctype html>
       <option value="3">Bo3</option>
     </select>
     <button id="btnAutoStep" class="primary">Auto-Step Top Rec</button>
+    <button id="btnAutoGame">Auto-Finish Map</button>
     <button id="btnUndo" disabled>Undo Step</button>
     <button id="btnSwapSides">Swap Sides</button>
     <select id="winnerSelect" aria-label="Map winner before advancing">
@@ -180,6 +199,7 @@ INDEX_HTML = """<!doctype html>
 <main>
   <section class="card">
     <h2 id="draftHeader">Game 1 of 5 — Turn: B1 (BLUE BAN)</h2>
+    <div id="turnStrip" class="turn-strip" aria-label="20-step draft sequence"></div>
     <div class="draft-grid">
       <div class="side-box blue">
         <strong id="blueHeader">Blue Side (Vanguard Five)</strong>
@@ -214,6 +234,7 @@ INDEX_HTML = """<!doctype html>
     <div style="margin-top:14px;">
       <strong style="font-size:0.86rem;">Fearless Series Lockout (<span id="lockedCount">0</span> champions permanently unavailable this series)</strong>
       <div id="lockedList" class="pill-list" style="margin-top:6px;"></div>
+      <div id="nextGameForecast" class="forecast-strip"></div>
     </div>
 
     <div id="completedWrap" style="margin-top:12px;display:none;">
@@ -326,8 +347,22 @@ function renderComp(el, comp) {
   if (!comp) return;
   const d = comp.damage || { AD: 0, AP: 0, Mixed: 0 };
   const open = (comp.open_roles || []).length ? comp.open_roles.join(", ") : "Full";
+  const assigns = Object.entries(comp.role_assignments || {}).map(([r, c]) => `${r.toUpperCase()}: ${c}`).join(" · ");
   const warns = (comp.warnings || []).map(w => `<div class="comp-warn">&#9888; ${escHtml(w)}</div>`).join("");
-  el.innerHTML = `AD ${d.AD} &middot; AP ${d.AP} &middot; Mixed ${d.Mixed} &middot; Frontline ${comp.frontline || 0} &middot; Engage ${comp.engage || 0} &middot; Open: ${escHtml(open)}${warns}`;
+  el.innerHTML = `AD ${d.AD} &middot; AP ${d.AP} &middot; Mixed ${d.Mixed} &middot; Frontline ${comp.frontline || 0} &middot; Engage ${comp.engage || 0} &middot; Open: ${escHtml(open)}${assigns ? `<div style="margin-top:2px;color:#cbd5e1;">${escHtml(assigns)}</div>` : ""}${warns}`;
+}
+
+function renderTurnStrip(seq, draft) {
+  const el = document.getElementById("turnStrip");
+  if (!el || !seq) return;
+  const hist = draft.history || [];
+  const idx = draft.step_index || 0;
+  el.innerHTML = seq.map((step, i) => {
+    const done = hist[i];
+    const cls = done ? `done-${done.side}` : (i === idx ? "active" : "");
+    const title = done ? `${step.slot}: ${done.champion}` : `${step.slot} (${step.side} ${step.action})`;
+    return `<div class="turn-slot ${cls}" title="${escHtml(title)}">${escHtml(step.slot)}${done ? ` ${escHtml(done.champion.slice(0, 4))}` : ""}</div>`;
+  }).join("");
 }
 
 function renderChampPool() {
@@ -372,6 +407,7 @@ async function refreshAll() {
   document.getElementById("draftHeader").textContent = turn
     ? `Game ${d.current_game} of ${d.max_games} — Turn: ${turn.slot} (${turn.side.toUpperCase()} ${turn.action.toUpperCase()})`
     : `Game ${d.current_game} of ${d.max_games} — Draft Complete (20/20)`;
+  renderTurnStrip(st.draft_sequence, d);
   document.getElementById("blueHeader").textContent = `Blue Side (${d.blue_team || "Vanguard Five"})`;
   document.getElementById("redHeader").textContent = `Red Side (${d.red_team || currentOpp})`;
   renderPills(document.getElementById("blueBans"), d.current_bans.blue, "ban");
@@ -390,6 +426,10 @@ async function refreshAll() {
 
   document.getElementById("lockedCount").textContent = String(d.locked_count);
   renderPills(document.getElementById("lockedList"), d.series_locked_picks, "locked");
+  const nextPinch = st.next_game_pinches || [];
+  document.getElementById("nextGameForecast").innerHTML = nextPinch.length
+    ? `<strong>Next-Map Lockout Forecast:</strong> ${nextPinch.map(p => `${escHtml(p.role.toUpperCase())} -> ${p.remaining_next_game} left${p.newly_pinched ? " (NEW PINCH)" : ""}`).join(" &middot; ")}`
+    : "Next-Map Lockout Forecast: Opponent comfort depth remains &ge;3 across tracked roles.";
 
   const compWrap = document.getElementById("completedWrap");
   if ((d.completed_games || []).length) {
@@ -403,6 +443,7 @@ async function refreshAll() {
   }
 
   document.getElementById("btnAutoStep").disabled = !turn;
+  document.getElementById("btnAutoGame").disabled = !turn;
   document.getElementById("btnUndo").disabled = (d.step_index || 0) === 0;
   document.getElementById("btnSwapSides").disabled = (d.step_index || 0) !== 0;
   document.getElementById("btnAdvance").disabled = !d.is_game_draft_complete || d.current_game >= d.max_games;
@@ -500,6 +541,10 @@ async function init() {
   });
   document.getElementById("btnAutoStep").addEventListener("click", async () => {
     await api("/api/draft/auto-step", { opp: currentOpp });
+    await refreshAll();
+  });
+  document.getElementById("btnAutoGame").addEventListener("click", async () => {
+    await api("/api/draft/auto-game", { opp: currentOpp });
     await refreshAll();
   });
   document.getElementById("btnUndo").addEventListener("click", async () => {
@@ -616,7 +661,8 @@ class CoachAppState:
         with self._lock:
             turn = self.series.current_turn
             blue_id = self.series.blue_team_id
-            red_id = opp_hint if opp_hint and opp_hint != blue_id and self.series.red_team_id == "apex-horizon" and opp_hint != "apex-horizon" else self.series.red_team_id
+            default_unswapped = blue_id == "c9-vanguard" and self.series.red_team_id == "apex-horizon"
+            red_id = opp_hint if (opp_hint and opp_hint != blue_id and default_unswapped) else self.series.red_team_id
             blue_pool = self.store.get_team_champion_pool(blue_id)
             red_pool = self.store.get_team_champion_pool(red_id)
             if turn is not None and turn[1] == "red":
@@ -631,15 +677,22 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
+        def _send_security_headers(self) -> None:
+            for k, v in SECURITY_HEADERS:
+                self.send_header(k, v)
+
         def _send_json(self, status: int, payload: dict[str, object]) -> None:
             raw = json.dumps(payload).encode("utf-8")
             self.send_response(status)
+            self._send_security_headers()
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
 
         def _read_json(self) -> dict[str, object]:
+            if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+                raise ValueError("Chunked Transfer-Encoding is not supported.")
             raw_len = self.headers.get("Content-Length") or "0"
             try:
                 length = int(raw_len)
@@ -681,7 +734,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                     {
                         "ok": True,
                         "service": "fearless-coach",
-                        "version": "0.4.0",
+                        "version": "0.5.0",
                         "catalog_size": len(CHAMPION_CATALOG),
                     },
                 )
@@ -722,6 +775,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                     ]
                 ).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
+                self._send_security_headers()
                 self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
                 self.send_header("Content-Length", str(len(metrics_body)))
                 self.end_headers()
@@ -730,6 +784,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
             if parsed.path == "/":
                 body = INDEX_HTML.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
+                self._send_security_headers()
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -740,6 +795,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                 return
             if parsed.path == "/api/state":
                 opp = qs.get("opp", ["apex-horizon"])[0]
+                scout_pool = app.store.get_team_champion_pool(opp)
                 with app._lock:
                     opp_pool, ally_pool = app.pools_for_active_turn(opp)
                     draft_dict = app.series.to_dict()
@@ -747,15 +803,18 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                     red_picks = list(app.series.current_picks["red"])
                     recs = recommend_next_actions(app.series, opponent_pool=opp_pool, top_k=6, ally_pool=ally_pool)
                     avail = app.series.available_champions()
+                    next_pinches = preview_fearless_impact(app.series, scout_pool)
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "draft": draft_dict,
+                        "draft_sequence": [{"slot": s, "side": sd, "action": act} for s, sd, act in DRAFT_SEQUENCE],
                         "comp_profiles": {
                             "blue": analyze_comp_profile(blue_picks),
                             "red": analyze_comp_profile(red_picks),
                         },
                         "matchup": evaluate_draft_matchup(blue_picks, red_picks),
+                        "next_game_pinches": next_pinches,
                         "recommendations": recs,
                         "available_champions": avail,
                         "champion_roles": {c: list(m.roles) for c, m in CHAMPION_CATALOG.items()},
@@ -784,7 +843,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                 self._send_json(
                     HTTPStatus.OK,
                     {
-                        "version": "0.4.0",
+                        "version": "0.5.0",
                         "draft": draft_dict,
                         "comp_profiles": {
                             "blue": analyze_comp_profile(blue_picks),
@@ -809,6 +868,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                 if qs.get("format", ["json"])[0] == "md":
                     raw = md.encode("utf-8")
                     self.send_response(HTTPStatus.OK)
+                    self._send_security_headers()
                     self.send_header("Content-Type", "text/markdown; charset=utf-8")
                     self.send_header("Content-Disposition", 'attachment; filename="fearlesscoach-brief.md"')
                     self.send_header("Content-Length", str(len(raw)))
@@ -858,6 +918,22 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                         entry = app.series.apply_action(turn[1], turn[2], recs[0]["champion"])
                         draft_dict = app.series.to_dict()
                     self._send_json(HTTPStatus.OK, {"entry": entry, "draft": draft_dict})
+                    return
+                if parsed.path == "/api/draft/auto-game":
+                    opp = str(body.get("opp") or "apex-horizon")
+                    with app._lock:
+                        if app.series.is_game_draft_complete:
+                            raise DraftError("draft_complete", "Draft is already complete.")
+                        applied = 0
+                        while not app.series.is_game_draft_complete:
+                            turn = app.series.current_turn
+                            assert turn is not None
+                            opp_pool, ally_pool = app.pools_for_active_turn(opp)
+                            recs = recommend_next_actions(app.series, opponent_pool=opp_pool, top_k=1, ally_pool=ally_pool)
+                            app.series.apply_action(turn[1], turn[2], recs[0]["champion"])
+                            applied += 1
+                        draft_dict = app.series.to_dict()
+                    self._send_json(HTTPStatus.OK, {"steps_applied": applied, "draft": draft_dict})
                     return
                 if parsed.path == "/api/draft/advance-game":
                     raw_winner = body.get("winner_side")

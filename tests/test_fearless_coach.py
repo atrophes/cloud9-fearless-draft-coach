@@ -21,6 +21,7 @@ from src.fearless_engine import (
     build_role_depth_summary,
     evaluate_draft_matchup,
     export_scouting_brief,
+    preview_fearless_impact,
     recommend_next_actions,
     solve_role_coverage,
 )
@@ -218,7 +219,7 @@ def test_v02_endpoints_undo_grid_ingest_brief_and_metrics() -> None:
     base = f"http://127.0.0.1:{port}"
     try:
         health = json.loads(urllib.request.urlopen(f"{base}/healthz", timeout=5).read())
-        assert health["ok"] is True and health["version"] == "0.4.0"
+        assert health["ok"] is True and health["version"] == "0.5.0"
         assert health["catalog_size"] >= 68
 
         # Auto-step then undo via POST /api/draft/undo.
@@ -501,9 +502,9 @@ def test_concurrent_http_burst_and_v04_endpoints() -> None:
         dup_res = json.loads(urllib.request.urlopen(dup_req, timeout=5).read())
         assert "skipped_duplicates" in dup_res["summary"]
 
-        # GET /api/export/series returns complete v0.4.0 JSON snapshot.
+        # GET /api/export/series returns complete v0.5.0 JSON snapshot.
         exp = json.loads(urllib.request.urlopen(f"{base}/api/export/series", timeout=5).read())
-        assert exp["version"] == "0.4.0" and exp["catalog_size"] >= 68
+        assert exp["version"] == "0.5.0" and exp["catalog_size"] >= 68
 
         # 20-thread concurrent HTTP burst across reads and writes must succeed cleanly.
         def worker(idx: int) -> int:
@@ -526,6 +527,68 @@ def test_concurrent_http_burst_and_v04_endpoints() -> None:
         with ThreadPoolExecutor(max_workers=10) as pool:
             statuses = list(pool.map(worker, range(20)))
         assert all(s == 200 for s in statuses)
+    finally:
+        server.shutdown()
+        server.server_close()
+        app.store.close()
+
+
+def test_auto_game_next_game_forecast_and_security_headers() -> None:
+    series = FearlessSeriesState(best_of=5)
+    opp_pool = {
+        "mid": [
+            {"champion": "Orianna", "picks": 4, "wins": 3, "win_rate": 0.75},
+            {"champion": "Azir", "picks": 3, "wins": 2, "win_rate": 0.67},
+            {"champion": "Viktor", "picks": 2, "wins": 1, "win_rate": 0.50},
+        ]
+    }
+    series.current_picks["blue"].append("Orianna")
+    forecast = preview_fearless_impact(series, opp_pool)
+    assert len(forecast) == 1
+    assert forecast[0]["role"] == "mid"
+    assert forecast[0]["remaining_now"] == 3
+    assert forecast[0]["remaining_next_game"] == 2
+    assert forecast[0]["newly_pinched"] is True
+
+    server, app = create_server("127.0.0.1", 0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        resp_root = urllib.request.urlopen(f"{base}/", timeout=5)
+        assert resp_root.headers.get("X-Content-Type-Options") == "nosniff"
+        assert resp_root.headers.get("X-Frame-Options") == "DENY"
+
+        st = json.loads(urllib.request.urlopen(f"{base}/api/state?opp=apex-horizon", timeout=5).read())
+        assert len(st["draft_sequence"]) == 20
+        assert "next_game_pinches" in st
+
+        # Auto-finish an entire 20-step map in 1 request, then reject duplicate auto-game.
+        auto_req = urllib.request.Request(
+            f"{base}/api/draft/auto-game",
+            data=json.dumps({"opp": "apex-horizon"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        auto_res = json.loads(urllib.request.urlopen(auto_req, timeout=5).read())
+        assert auto_res["steps_applied"] == 20
+        assert auto_res["draft"]["is_game_draft_complete"] is True
+
+        with pytest.raises(urllib.error.HTTPError) as done_err:
+            urllib.request.urlopen(auto_req, timeout=5)
+        assert done_err.value.code == 400
+
+        # Chunked Transfer-Encoding is rejected cleanly with HTTP 400.
+        chunk_req = urllib.request.Request(
+            f"{base}/api/draft/undo",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as chunk_err:
+            urllib.request.urlopen(chunk_req, timeout=5)
+        assert chunk_err.value.code == 400
     finally:
         server.shutdown()
         server.server_close()
