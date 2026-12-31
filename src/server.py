@@ -103,6 +103,7 @@ INDEX_HTML = """<!doctype html>
   button, select {
     background: #1a253d; color: var(--text); border: 1px solid #32456b;
     border-radius: 6px; padding: 7px 12px; font-size: 0.85rem; cursor: pointer;
+    max-width: 100%; min-width: 0;
   }
   button.primary { background: #2563eb; border-color: #3b82f6; font-weight: 600; }
   button:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -172,7 +173,7 @@ INDEX_HTML = """<!doctype html>
 <body>
 <header>
   <div>
-    <h1>FearlessCoach <span id="formatBadge" class="badge live">Bo5 Fearless Ready</span> <span id="scoreBadge" class="badge">Score 0 - 0</span> <span class="badge">GRID SQLite v0.7.0</span></h1>
+    <h1>FearlessCoach <span id="formatBadge" class="badge live">Bo5 Fearless Ready</span> <span id="scoreBadge" class="badge">Score 0 - 0</span> <span class="badge">GRID SQLite v0.8.0</span></h1>
   </div>
   <div class="controls" style="margin:0;">
     <label for="oppSelect" style="font-size:0.82rem;color:var(--muted);">Scout:</label>
@@ -310,6 +311,10 @@ INDEX_HTML = """<!doctype html>
         <button id="btnIngestGrid">Ingest GRID Feed</button>
         <button id="btnLoadSampleGrid" type="button">Load Sample Envelope</button>
       </div>
+      <div class="controls" style="margin:8px 0 0;">
+        <select id="gridSeriesSelect" aria-label="Ingested GRID series"></select>
+        <button id="btnSyncSeries" type="button">Sync Series to Draft</button>
+      </div>
       <div id="ingestStatus" class="status-msg"></div>
     </div>
 
@@ -399,6 +404,16 @@ async function loadTeams() {
     currentOpp = teams.teams[0].team_id;
     sel.value = currentOpp;
   }
+}
+
+async function loadSeriesList() {
+  const res = await api("/api/series");
+  const sel = document.getElementById("gridSeriesSelect");
+  if (!sel) return;
+  const list = res.series || [];
+  const prev = sel.value;
+  sel.innerHTML = list.map(s => `<option value="${escHtml(s.series_id)}">${escHtml(s.series_id)}: ${escHtml(s.blue_team_name)} vs ${escHtml(s.red_team_name)} (${escHtml(s.format)})</option>`).join("");
+  if (prev && list.some(s => s.series_id === prev)) sel.value = prev;
 }
 
 async function refreshAll() {
@@ -523,7 +538,7 @@ async function doAction(champ) {
 }
 
 async function init() {
-  await loadTeams();
+  await Promise.all([loadTeams(), loadSeriesList()]);
   const sel = document.getElementById("oppSelect");
   const boSel = document.getElementById("boSelect");
 
@@ -547,11 +562,13 @@ async function init() {
 
   sel.addEventListener("change", async () => {
     currentOpp = sel.value;
+    document.getElementById("seriesSimWrap").style.display = "none";
     await api("/api/draft/reset", { opp: currentOpp, best_of: currentBestOf });
     await refreshAll();
   });
   boSel.addEventListener("change", async () => {
     currentBestOf = parseInt(boSel.value, 10) === 3 ? 3 : 5;
+    document.getElementById("seriesSimWrap").style.display = "none";
     await api("/api/draft/reset", { opp: currentOpp, best_of: currentBestOf });
     await refreshAll();
   });
@@ -578,6 +595,7 @@ async function init() {
     await refreshAll();
   });
   document.getElementById("btnSeedMap3").addEventListener("click", async () => {
+    document.getElementById("seriesSimWrap").style.display = "none";
     await api("/api/draft/reset", { opp: currentOpp, best_of: currentBestOf });
     await api("/api/draft/seed-locks", {
       current_game: 3,
@@ -615,6 +633,7 @@ async function init() {
     window.location.href = `/api/export/series?download=1`;
   });
   document.getElementById("btnReset").addEventListener("click", async () => {
+    document.getElementById("seriesSimWrap").style.display = "none";
     await api("/api/draft/reset", { opp: currentOpp, best_of: currentBestOf });
     await refreshAll();
   });
@@ -650,7 +669,27 @@ async function init() {
       const res = await api("/api/grid/ingest", { jsonl: raw });
       stEl.className = "status-msg";
       stEl.textContent = `Ingested ${res.summary.series_count} series, ${res.summary.games_count} games, ${res.summary.draft_actions_count} draft actions (${res.summary.skipped_duplicates || 0} dupes skipped).`;
-      await loadTeams();
+      await Promise.all([loadTeams(), loadSeriesList()]);
+      await refreshAll();
+    } catch (err) {
+      stEl.className = "status-msg err";
+      stEl.textContent = err.message;
+    }
+  });
+  document.getElementById("btnSyncSeries").addEventListener("click", async () => {
+    const stEl = document.getElementById("ingestStatus");
+    const seriesId = document.getElementById("gridSeriesSelect").value;
+    if (!seriesId) return;
+    try {
+      const res = await api("/api/grid/sync-series", { series_id: seriesId });
+      document.getElementById("seriesSimWrap").style.display = "none";
+      if (res.draft && res.draft.red_team_id) {
+        currentOpp = res.draft.red_team_id;
+        const oppEl = document.getElementById("oppSelect");
+        if ([...oppEl.options].some(o => o.value === currentOpp)) oppEl.value = currentOpp;
+      }
+      stEl.className = "status-msg";
+      stEl.textContent = `Synced ${seriesId}: Game ${res.draft.current_game}/${res.draft.max_games}, ${res.draft.locked_count} Fearless locks.`;
       await refreshAll();
     } catch (err) {
       stEl.className = "status-msg err";
@@ -779,7 +818,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                     {
                         "ok": True,
                         "service": "fearless-coach",
-                        "version": "0.7.0",
+                        "version": "0.8.0",
                         "catalog_size": len(CHAMPION_CATALOG),
                     },
                 )
@@ -838,6 +877,9 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
             if parsed.path == "/api/teams":
                 self._send_json(HTTPStatus.OK, {"teams": app.store.list_teams()})
                 return
+            if parsed.path == "/api/series":
+                self._send_json(HTTPStatus.OK, {"series": app.store.list_series()})
+                return
             if parsed.path == "/api/state":
                 opp = qs.get("opp", ["apex-horizon"])[0]
                 scout_pool = app.store.get_team_champion_pool(opp)
@@ -886,7 +928,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                     blue_picks = list(app.series.current_picks["blue"])
                     red_picks = list(app.series.current_picks["red"])
                 payload = {
-                    "version": "0.7.0",
+                    "version": "0.8.0",
                     "draft": draft_dict,
                     "comp_profiles": {
                         "blue": analyze_comp_profile(blue_picks),
@@ -1055,6 +1097,27 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                             "teams": app.store.list_teams(),
                         },
                     )
+                    return
+                if parsed.path == "/api/grid/sync-series":
+                    series_id = body.get("series_id")
+                    if not isinstance(series_id, str) or not series_id.strip():
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "missing_series_id", "message": "Field 'series_id' must be a non-empty string."},
+                        )
+                        return
+                    snapshot = app.store.get_series_draft_snapshot(series_id.strip())
+                    if snapshot is None:
+                        self._send_json(
+                            HTTPStatus.NOT_FOUND,
+                            {"error": "series_not_found", "message": f"Unknown GRID series: {series_id}"},
+                        )
+                        return
+                    hydrated = FearlessSeriesState.from_grid_snapshot(snapshot)
+                    with app._lock:
+                        app.series = hydrated
+                        draft_dict = app.series.to_dict()
+                    self._send_json(HTTPStatus.OK, {"series_id": series_id.strip(), "draft": draft_dict})
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
             except PayloadTooLargeError as exc:

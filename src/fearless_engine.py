@@ -380,6 +380,60 @@ class FearlessSeriesState:
             "available_count": len(self.available_champions()),
         }
 
+    @classmethod
+    def from_grid_snapshot(cls, snapshot: dict[str, Any]) -> "FearlessSeriesState":
+        """Hydrate an authoritative FearlessSeriesState from a GridScoutingStore series snapshot."""
+        best_of = 3 if int(snapshot.get("best_of") or 5) == 3 else 5
+        max_games = 3 if best_of == 3 else 5
+        completed_games: list[dict[str, Any]] = []
+        locked_picks: list[str] = []
+        seen_locked: set[str] = set()
+
+        for g in snapshot.get("completed_games") or []:
+            b_picks = [c for c in (g.get("blue_picks") or []) if c in CHAMPION_CATALOG]
+            r_picks = [c for c in (g.get("red_picks") or []) if c in CHAMPION_CATALOG]
+            b_bans = [c for c in (g.get("blue_bans") or []) if c in CHAMPION_CATALOG]
+            r_bans = [c for c in (g.get("red_bans") or []) if c in CHAMPION_CATALOG]
+            completed_games.append(
+                {
+                    "game": int(g.get("game") or (len(completed_games) + 1)),
+                    "blue_team": str(g.get("blue_team") or snapshot.get("blue_team") or "Blue Team"),
+                    "red_team": str(g.get("red_team") or snapshot.get("red_team") or "Red Team"),
+                    "blue_team_id": str(g.get("blue_team_id") or snapshot.get("blue_team_id") or "team-blue"),
+                    "red_team_id": str(g.get("red_team_id") or snapshot.get("red_team_id") or "team-red"),
+                    "winner_side": g.get("winner_side"),
+                    "winner_team_id": g.get("winner_team_id"),
+                    "blue_bans": b_bans,
+                    "red_bans": r_bans,
+                    "blue_picks": b_picks,
+                    "red_picks": r_picks,
+                }
+            )
+            for champ in b_picks + r_picks:
+                if champ not in seen_locked:
+                    seen_locked.add(champ)
+                    locked_picks.append(champ)
+
+        current_game = max(1, min(max_games, int(snapshot.get("current_game") or 1)))
+        state = cls(
+            best_of=best_of,
+            blue_team=str(snapshot.get("blue_team") or "Blue Team"),
+            red_team=str(snapshot.get("red_team") or "Red Team"),
+            blue_team_id=str(snapshot.get("blue_team_id") or "team-blue"),
+            red_team_id=str(snapshot.get("red_team_id") or "team-red"),
+            current_game=current_game,
+            series_locked_picks=locked_picks,
+            completed_games=completed_games,
+        )
+
+        for act in snapshot.get("active_actions") or []:
+            champ = str(act.get("champion") or "")
+            if champ not in CHAMPION_CATALOG:
+                continue
+            state.apply_action(str(act.get("side") or ""), str(act.get("action") or ""), champ)
+
+        return state
+
 
 ROLES_ORDER: tuple[str, ...] = ("top", "jungle", "mid", "bot", "support")
 

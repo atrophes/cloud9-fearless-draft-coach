@@ -220,7 +220,7 @@ def test_v02_endpoints_undo_grid_ingest_brief_and_metrics() -> None:
     base = f"http://127.0.0.1:{port}"
     try:
         health = json.loads(urllib.request.urlopen(f"{base}/healthz", timeout=5).read())
-        assert health["ok"] is True and health["version"] == "0.7.0"
+        assert health["ok"] is True and health["version"] == "0.8.0"
         assert health["catalog_size"] >= 72
 
         # Auto-step then undo via POST /api/draft/undo.
@@ -503,9 +503,9 @@ def test_concurrent_http_burst_and_v04_endpoints() -> None:
         dup_res = json.loads(urllib.request.urlopen(dup_req, timeout=5).read())
         assert "skipped_duplicates" in dup_res["summary"]
 
-        # GET /api/export/series returns complete v0.7.0 JSON snapshot.
+        # GET /api/export/series returns complete v0.8.0 JSON snapshot.
         exp = json.loads(urllib.request.urlopen(f"{base}/api/export/series", timeout=5).read())
-        assert exp["version"] == "0.7.0" and exp["catalog_size"] >= 72
+        assert exp["version"] == "0.8.0" and exp["catalog_size"] >= 72
 
         # 20-thread concurrent HTTP burst across reads and writes must succeed cleanly.
         def worker(idx: int) -> int:
@@ -763,6 +763,150 @@ def test_v07_flex_role_fit_ban_synergy_seed_locks_and_grid_clamping() -> None:
         # Series JSON download attachment header.
         dl_resp = urllib.request.urlopen(f"{base}/api/export/series?download=1", timeout=5)
         assert "fearlesscoach-series.json" in (dl_resp.headers.get("Content-Disposition") or "")
+    finally:
+        server.shutdown()
+        server.server_close()
+        app.store.close()
+
+
+def test_v08_grid_series_sync_and_name_hydration() -> None:
+    # 1. Team names upgrade cleanly when an event arrives before includesFullState snapshot.
+    store = GridScoutingStore(":memory:")
+    bare_event = json.dumps(
+        {
+            "seriesId": "late-meta-bo5",
+            "sequenceNumber": 1,
+            "events": [
+                {
+                    "type": "team-banned-character",
+                    "gameNumber": 1,
+                    "gameClockSec": 0,
+                    "actor": {"teamId": "c9-main", "side": "blue"},
+                    "target": {"name": "Maokai"},
+                }
+            ],
+        }
+    )
+    late_snapshot = json.dumps(
+        {
+            "seriesId": "late-meta-bo5",
+            "sequenceNumber": 2,
+            "seriesState": {
+                "includesFullState": True,
+                "tournament": "LTA Playoffs",
+                "format": "Bo5",
+                "teams": [{"id": "c9-main", "name": "Cloud9 Kia"}, {"id": "tl-main", "name": "Team Liquid"}],
+                "games": [
+                    {"number": 1, "winnerTeamId": "c9-main"},
+                    {"number": 2, "clockSec": 0},
+                ],
+            },
+            "events": [
+                {
+                    "type": "team-picked-character",
+                    "gameNumber": 1,
+                    "gameClockSec": 0,
+                    "actor": {"teamId": "c9-main", "side": "blue", "playerId": "c9-mid"},
+                    "target": {"name": "Azir", "role": "mid"},
+                },
+                {
+                    "type": "team-picked-character",
+                    "gameNumber": 1,
+                    "gameClockSec": 0,
+                    "actor": {"teamId": "tl-main", "side": "red", "playerId": "tl-sup"},
+                    "target": {"name": "Rell", "role": "support"},
+                },
+                # Game 2 active draft: B1 + ! undo + B1 + B2
+                {
+                    "type": "team-banned-character",
+                    "gameNumber": 2,
+                    "gameClockSec": 0,
+                    "actor": {"teamId": "c9-main", "side": "blue"},
+                    "target": {"name": "Teemo"},
+                },
+                {
+                    "type": "team-!banned-character",
+                    "gameNumber": 2,
+                    "gameClockSec": 0,
+                    "actor": {"teamId": "c9-main", "side": "blue"},
+                    "target": {"name": "Teemo"},
+                },
+                {
+                    "type": "team-banned-character",
+                    "gameNumber": 2,
+                    "gameClockSec": 0,
+                    "actor": {"teamId": "c9-main", "side": "blue"},
+                    "target": {"name": "Vi"},
+                },
+                {
+                    "type": "team-banned-character",
+                    "gameNumber": 2,
+                    "gameClockSec": 0,
+                    "actor": {"teamId": "tl-main", "side": "red"},
+                    "target": {"name": "Orianna"},
+                },
+            ],
+        }
+    )
+    store.ingest_jsonl_lines([bare_event, late_snapshot])
+    series_rows = store.list_series()
+    assert len(series_rows) == 1
+    assert series_rows[0]["blue_team_name"] == "Cloud9 Kia"
+    assert series_rows[0]["red_team_name"] == "Team Liquid"
+
+    snap = store.get_series_draft_snapshot("late-meta-bo5")
+    assert snap is not None
+    hydrated = FearlessSeriesState.from_grid_snapshot(snap)
+    assert hydrated.best_of == 5
+    assert hydrated.current_game == 2
+    assert hydrated.series_score == {"blue": 1, "red": 0}
+    assert hydrated.series_locked_picks == ["Azir", "Rell"]
+    assert hydrated.current_bans == {"blue": ["Vi"], "red": ["Orianna"]}
+    assert hydrated.current_turn == ("B3", "blue", "ban")
+    store.close()
+
+    # 2. HTTP GET /api/series and POST /api/grid/sync-series (+ 404 on unknown series).
+    server, app = create_server("127.0.0.1", 0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        health = json.loads(urllib.request.urlopen(f"{base}/healthz", timeout=5).read())
+        assert health["version"] == "0.8.0"
+
+        ingest_req = urllib.request.Request(
+            f"{base}/api/grid/ingest",
+            data=json.dumps({"jsonl": "\n".join([bare_event, late_snapshot])}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        urllib.request.urlopen(ingest_req, timeout=5).read()
+
+        listed = json.loads(urllib.request.urlopen(f"{base}/api/series", timeout=5).read())
+        assert any(s["series_id"] == "late-meta-bo5" for s in listed["series"])
+
+        sync_req = urllib.request.Request(
+            f"{base}/api/grid/sync-series",
+            data=json.dumps({"series_id": "late-meta-bo5"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        synced = json.loads(urllib.request.urlopen(sync_req, timeout=5).read())
+        assert synced["draft"]["current_game"] == 2
+        assert synced["draft"]["blue_team"] == "Cloud9 Kia"
+        assert synced["draft"]["series_locked_picks"] == ["Azir", "Rell"]
+        assert synced["draft"]["current_turn"]["slot"] == "B3"
+
+        miss_req = urllib.request.Request(
+            f"{base}/api/grid/sync-series",
+            data=json.dumps({"series_id": "does-not-exist"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as miss_err:
+            urllib.request.urlopen(miss_req, timeout=5)
+        assert miss_err.value.code == 404
     finally:
         server.shutdown()
         server.server_close()

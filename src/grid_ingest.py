@@ -392,6 +392,10 @@ class GridScoutingStore:
             ON CONFLICT(series_id) DO UPDATE SET
                 tournament = excluded.tournament,
                 format = excluded.format,
+                blue_team_id = CASE WHEN excluded.blue_team_id != 'team-blue' THEN excluded.blue_team_id ELSE series.blue_team_id END,
+                blue_team_name = CASE WHEN excluded.blue_team_name != 'Blue Team' THEN excluded.blue_team_name ELSE series.blue_team_name END,
+                red_team_id = CASE WHEN excluded.red_team_id != 'team-red' THEN excluded.red_team_id ELSE series.red_team_id END,
+                red_team_name = CASE WHEN excluded.red_team_name != 'Red Team' THEN excluded.red_team_name ELSE series.red_team_name END,
                 winner_team_id = COALESCE(excluded.winner_team_id, series.winner_team_id)
             """,
             (
@@ -578,6 +582,128 @@ class GridScoutingStore:
                 },
                 "top_target_bans_against": self.get_team_target_bans(team_id),
                 "sample_points": points[:80],
+            }
+
+    def list_series(self) -> list[dict[str, Any]]:
+        """List ingested GRID series with format, teams, and recorded game count."""
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT s.series_id,
+                       s.tournament,
+                       s.format,
+                       s.blue_team_id,
+                       s.blue_team_name,
+                       s.red_team_id,
+                       s.red_team_name,
+                       s.winner_team_id,
+                       COUNT(g.game_number) AS games_count
+                FROM series s
+                LEFT JOIN games g ON g.series_id = s.series_id
+                GROUP BY s.series_id
+                ORDER BY s.series_id ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_series_draft_snapshot(self, series_id: str) -> dict[str, Any] | None:
+        """Reconstruct completed maps, Fearless lockouts, and active-map draft actions for a series."""
+        with self._lock:
+            s_row = self.conn.execute(
+                "SELECT * FROM series WHERE series_id = ?",
+                (series_id,),
+            ).fetchone()
+            if s_row is None:
+                return None
+
+            games_rows = self.conn.execute(
+                """
+                SELECT game_number, blue_team_id, red_team_id, winner_team_id, duration_sec
+                FROM games
+                WHERE series_id = ?
+                ORDER BY game_number ASC
+                """,
+                (series_id,),
+            ).fetchall()
+
+            action_rows = self.conn.execute(
+                """
+                SELECT game_number, sequence_number, team_id, side, action_type, champion
+                FROM draft_actions
+                WHERE series_id = ? AND reverted = 0
+                ORDER BY game_number ASC, sequence_number ASC, id ASC
+                """,
+                (series_id,),
+            ).fetchall()
+
+            actions_by_game: dict[int, list[dict[str, Any]]] = {}
+            for a in action_rows:
+                actions_by_game.setdefault(int(a["game_number"]), []).append(
+                    {
+                        "side": str(a["side"]),
+                        "action": str(a["action_type"]),
+                        "champion": str(a["champion"]),
+                        "team_id": str(a["team_id"]),
+                    }
+                )
+
+            fmt = str(s_row["format"] or "Bo5")
+            best_of = 3 if "3" in fmt else 5
+            max_games = 3 if best_of == 3 else 5
+
+            completed_games: list[dict[str, Any]] = []
+            active_game = 1
+            active_actions: list[dict[str, Any]] = []
+
+            highest_game = max([int(g["game_number"]) for g in games_rows], default=1)
+            for idx, g in enumerate(games_rows):
+                g_num = int(g["game_number"])
+                g_actions = actions_by_game.get(g_num, [])
+                winner_tid = g["winner_team_id"]
+                is_last_recorded = idx == len(games_rows) - 1
+                # A game is completed if it has a recorded winner or a later game already started.
+                if winner_tid is not None or not is_last_recorded:
+                    b_id = str(g["blue_team_id"])
+                    r_id = str(g["red_team_id"])
+                    winner_side = "blue" if winner_tid == b_id else ("red" if winner_tid == r_id else None)
+                    completed_games.append(
+                        {
+                            "game": g_num,
+                            "blue_team": str(s_row["blue_team_name"]) if b_id == s_row["blue_team_id"] else str(s_row["red_team_name"]),
+                            "red_team": str(s_row["red_team_name"]) if r_id == s_row["red_team_id"] else str(s_row["blue_team_name"]),
+                            "blue_team_id": b_id,
+                            "red_team_id": r_id,
+                            "winner_side": winner_side,
+                            "winner_team_id": winner_tid,
+                            "blue_bans": [a["champion"] for a in g_actions if a["side"] == "blue" and a["action"] == "ban"],
+                            "red_bans": [a["champion"] for a in g_actions if a["side"] == "red" and a["action"] == "ban"],
+                            "blue_picks": [a["champion"] for a in g_actions if a["side"] == "blue" and a["action"] == "pick"],
+                            "red_picks": [a["champion"] for a in g_actions if a["side"] == "red" and a["action"] == "pick"],
+                        }
+                    )
+                    if is_last_recorded:
+                        active_game = min(max_games, g_num + 1)
+                        active_actions = []
+                else:
+                    active_game = min(max_games, g_num)
+                    active_actions = g_actions
+
+            if not games_rows:
+                active_game = 1
+            elif highest_game >= max_games and completed_games and completed_games[-1]["game"] == max_games:
+                active_game = max_games
+
+            return {
+                "series_id": str(s_row["series_id"]),
+                "tournament": str(s_row["tournament"]),
+                "best_of": best_of,
+                "blue_team": str(s_row["blue_team_name"]),
+                "red_team": str(s_row["red_team_name"]),
+                "blue_team_id": str(s_row["blue_team_id"]),
+                "red_team_id": str(s_row["red_team_id"]),
+                "completed_games": completed_games,
+                "current_game": active_game,
+                "active_actions": active_actions,
             }
 
 
