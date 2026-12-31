@@ -803,10 +803,13 @@ def recommend_next_actions(
 
     # Flatten opponent historical pick weights (incorporating per-champion win rate).
     opp_comfort: dict[str, float] = {}
-    role_remaining_count: dict[str, int] = {}
+    next_locked = set(state.series_locked_picks) | set(ally_picks) | set(opp_picks)
+    role_available: dict[str, set[str]] = {}
+    next_depth: dict[str, int] = {}
     for role, entries in opp_pool.items():
-        avail_in_role = [e for e in entries if e["champion"] not in unavailable]
-        role_remaining_count[role] = len(avail_in_role)
+        observed = {e["champion"] for e in entries}
+        role_available[role] = observed - unavailable
+        next_depth[role] = len(observed - next_locked)
         for e in entries:
             c = e["champion"]
             picks_n = int(e.get("picks", 1))
@@ -828,6 +831,7 @@ def recommend_next_actions(
     ally_ad = sum(1 for c in ally_picks if CHAMPION_CATALOG[c].damage_type == "AD")
     ally_frontline = sum(1 for c in ally_picks if "frontline" in CHAMPION_CATALOG[c].tags)
     ally_cov_now = solve_role_coverage(ally_picks)
+    ally_roles = {champ: role for role, champ in ally_cov_now["assigned"].items()}
     ally_open_roles = set(ally_cov_now["open_roles"])
     ally_base_unassigned = len(ally_cov_now["unassigned"])
     opp_cov_now = solve_role_coverage(opp_picks) if opp_picks else {"open_roles": list(ROLES_ORDER), "unassigned": []}
@@ -848,15 +852,17 @@ def recommend_next_actions(
         if comfort_hits > 0:
             squeeze += min(2.6, 0.9 * comfort_hits)
             for role in meta.roles:
-                rem = role_remaining_count.get(role, 99)
+                if role not in role_available or champ_name not in role_available[role]:
+                    continue
+                rem = len(role_available[role])
+                squeeze_targets.append(f"{role}({rem} left)")
                 if rem <= 2:
-                    squeeze += 1.6  # Pinch multiplier!
-                    squeeze_targets.append(f"{role}({rem} left)")
-                    if action_type == "pick" and rem == 2:
-                        series_pinch = max(series_pinch, 0.85)
-                elif role in opp_pool and any(e["champion"] == champ_name for e in opp_pool[role]):
-                    squeeze_targets.append(f"{role}({rem} left)")
-                    if action_type == "pick" and rem == 3:
+                    squeeze += 1.6
+                # Bans return next map. Only a pick can remove a future comfort option.
+                if action_type == "pick" and state.current_game < state.max_games:
+                    if next_depth[role] <= 2:
+                        series_pinch = 0.85
+                    elif next_depth[role] == 3:
                         series_pinch = max(series_pinch, 0.65)
 
         synergy = sum(0.65 for ally in ally_picks if ally in meta.synergies or champ_name in CHAMPION_CATALOG[ally].synergies)
@@ -867,6 +873,7 @@ def recommend_next_actions(
         opp_role_fit = 0.0
         opp_synergy = 0.0
         assigned_role: str | None = None
+        role_moves = []
         delta_win_prob = 0.0
         if action_type == "ban" and opp_picks:
             if len(opp_picks) < 5:
@@ -893,12 +900,13 @@ def recommend_next_actions(
                 ally_next_cov = solve_role_coverage(ally_picks + [champ_name])
                 if len(ally_next_cov["unassigned"]) == ally_base_unassigned:
                     role_fit += 0.70 + (0.10 if meta.roles[0] in ally_open_roles else 0.0)
+                    for role, champ in ally_next_cov["assigned"].items():
+                        if champ == champ_name:
+                            assigned_role = role
+                        elif champ in ally_roles and ally_roles[champ] != role:
+                            role_moves.append(f"{champ} {ally_roles[champ]} -> {role}")
                 else:
                     role_fit -= 1.25
-                for r_name, c_name in ally_next_cov["assigned"].items():
-                    if c_name == champ_name:
-                        assigned_role = r_name
-                        break
             sim_blue = ally_picks + [champ_name] if side == "blue" else state.current_picks["blue"]
             sim_red = ally_picks + [champ_name] if side == "red" else state.current_picks["red"]
             proj_mu = evaluate_draft_matchup(sim_blue, sim_red)
@@ -935,9 +943,8 @@ def recommend_next_actions(
                 + role_fit
                 + comfort_bonus
             )
-            reason = (
-                f"Flex({','.join(meta.roles)}) + squeeze {squeeze:.2f} + syn/cnt {synergy + counter:.2f} + role {role_fit:+.2f}"
-            )
+            reason = "; ".join([f"Fill {assigned_role}", *role_moves]) if assigned_role else "Role clash"
+            reason += f"; squeeze {squeeze:.2f}, synergy/counter {synergy + counter:.2f}"
 
         recommendations.append(
             {
@@ -947,6 +954,7 @@ def recommend_next_actions(
                 "score": round(score, 3),
                 "delta_win_prob": delta_win_prob,
                 "assigned_role": assigned_role,
+                "role_clash": role_fit < 0 or opp_role_fit < 0,
                 "squeeze_targets": squeeze_targets,
                 "breakdown": {
                     "base_power": round(meta.base_power, 2),
@@ -965,7 +973,8 @@ def recommend_next_actions(
             }
         )
 
-    recommendations.sort(key=lambda r: (-r["score"], r["champion"]))
+    # Keep off-role options for manual review, but never auto-draft one over a fit.
+    recommendations.sort(key=lambda r: (r["role_clash"], -r["score"], r["champion"]))
     return recommendations[:top_k]
 
 

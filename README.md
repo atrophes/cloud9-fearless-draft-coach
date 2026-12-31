@@ -20,10 +20,27 @@ pytest -q
 
 # 2. Run the deterministic GRID ingestion, Fearless Bo5 simulation & throughput benchmark
 python3 -m src.demo
+python3 -m src.benchmark
 
 # 3. Launch the interactive coaching studio (or click Run > FearlessCoach Server in PyCharm)
 python3 -m src.server --port 8789
 ```
+
+## Can both teams field five roles?
+
+On the bundled synthetic data, comfort bonuses used to outweigh a missing role. In Game 1, Blue took Hwei alongside Leona, Neeko, Jhin and Ambessa, leaving no jungler. Recommendations now rank picks that add a distinct role first. Phase-two bans use the same check against the opponent. Within each group, score wins, then champion name breaks ties. Manual off-role picks remain available.
+
+`/api/state` exposes `role_clash` and explains flex moves in `reason`, for example `Fill mid; Taliyah mid -> jungle` when adding Azir to Rumble and Taliyah. Squeeze bonuses use observed roles. The `series_pinch` bonus counts returning bans as available next map and stops on the final map.
+
+Run `python3 -m src.benchmark` to replay three full five-map scenarios. A separate checker tries up to 120 role assignments per lineup without using the engine's solver.
+
+| Scouting pools | Five-role lineups at `4da8cef` | Now | Distinct picks now |
+| --- | ---: | ---: | ---: |
+| Sample | 8/10 | 10/10 | 50/50 |
+| Sample with sides reversed | 8/10 | 10/10 | 50/50 |
+| No scouting | 10/10 | 10/10 | 50/50 |
+
+Local Python 3.11.9 run: **29 tests passed**, **30/30** lineups covered all roles, **179.92 ms** total for the three simulations excluding ingestion and verification. Timing varies. This checks draft feasibility against the catalog, not win prediction accuracy or every possible draft.
 
 ## Opening in JetBrains PyCharm
 
