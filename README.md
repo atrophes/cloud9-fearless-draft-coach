@@ -1,0 +1,36 @@
+# FearlessCoach — LoL Fearless Draft & Macro Scouting Engine
+
+**Zero-dependency Python 3.11+ & SQLite League of Legends coaching platform** built for **Cloud9 x JetBrains: Sky's The Limit Hackathon 2026** (*Category 2: League of Legends Macro Scouting & Fearless Draft Management*).
+
+## Why FearlessCoach?
+
+Under Riot Games' **Fearless Draft** format for Bo3 and Bo5 series, every champion *picked* in Game 1..N is permanently locked out for *both* teams for the remainder of the series—while per-game bans reset each map. By Game 5, **40 champions are locked out** before the 10 standard bans even begin (**50 total champions unavailable**).
+
+**FearlessCoach** gives esports coaches and analysts an offline-first, deterministic coaching workstation:
+1. **GRID-Compatible Event Feed Ingester & SQLite Store (`src/grid_ingest.py`):** Thread-safe (`RLock`) streaming parser for GRID-schema JSON Lines (`.jsonl` / `.jsonl.gz`, plus optional `.zst` when `zstandard` is installed), handling `{actor}-{action}-{target}` envelopes idempotently (unique `(series_id, game_number, sequence_number)` indexes prevent duplicate double-counting on re-ingest), `!` undo events (`team-!banned-character`), `seriesState.games[].winnerTeamId` snapshot winners, per-champion win rates, opponent target-bans (`get_team_target_bans`), and Summoner's Rift `{x, y}` early-game proximity zones.
+2. **Exact Bo3/Bo5 Fearless Draft State Machine & Bipartite Role Solver (`src/fearless_engine.py`):** Enforces the 20-step tournament pick/ban sequence (`B1-B3`, `P1-P2`, `B4-B5`, `P3-P4`, `P5`) across a **68-champion catalog**, locks prior picks series-wide, resets bans between maps, supports step-level **Undo** (`undo_last_action`), between-map **Side Swap** (`swap_sides`), and **Series Score** tracking (`winner_side`), solves exact flex-champion role coverage (`solve_role_coverage` across Top/Jungle/Mid/Bot/Support), computes deterministic **Blue vs Red Draft Matchup Edge** (`evaluate_draft_matchup`), analyzes live **Team Composition Balance & Gaps**, and scores candidate picks/bans symmetrically for both Blue and Red turns by **Pool Squeeze Index** (weighted by champion win rate), **Ally Comfort Familiarity**, **Role-Flex Entropy**, **Synergy/Counter Delta**, **Composition Balance**, and **Open-Role Fit**.
+3. **Macro Scouting, 5-Role Depth Matrix & Game-Prep Brief Export:** Surfaces opponent early-game jungle proximity (`<14:00` Top/Mid/Bot split), Dragon/Voidgrub/Herald/Tower conversion rates, 5-role remaining comfort depth (`build_role_depth_summary`), target-ban telemetry, red-alert **Champion Pool Pinch** warnings when an opponent drops to <= 2 un-locked comfort picks in a role, and 1-click Markdown **Game-Prep Brief** + JSON **Series Export** (`GET /api/export/brief`, `GET /api/export/series`).
+4. **PyCharm-Ready Interactive Coaching Studio (`src/server.py`, v0.4.0):** Pre-configured `.idea/runConfigurations/` XML files for 1-click launch in **JetBrains PyCharm** (plus `pytest` runner), serving a thread-safe (`RLock`), XSS-safe dark-mode interactive draft board with live **Matchup Edge Bar**, **Series Score & Side Swap**, **5-Role Pool Depth Matrix**, **Champion Search & Role Filter Tabs**, Bo3/Bo5 format toggle, live GRID JSONL feed ingestion (`POST /api/grid/ingest` with `413` 1 MiB body bound & `skipped_duplicates`), `/healthz` + Prometheus `/metrics`, and SVG Summoner's Rift spatial map at `http://127.0.0.1:8789`.
+
+## Quickstart
+
+```bash
+# 1. Run automated unit + HTTP integration test suite
+pytest -q
+
+# 2. Run the deterministic GRID ingestion, Fearless Bo5 simulation & throughput benchmark
+python3 -m src.demo
+
+# 3. Launch the interactive coaching studio (or click Run > FearlessCoach Server in PyCharm)
+python3 -m src.server --port 8789
+```
+
+## Opening in JetBrains PyCharm
+
+Open `projects/cash-contests/cloud9-fearless-draft-coach` in **PyCharm** (or IntelliJ IDEA with the Python plugin):
+- Run **`FearlessCoach Server`** from the top-right run configuration selector to launch `http://127.0.0.1:8789`.
+- Run **`Pytest Suite`** to execute all tests directly inside PyCharm's test runner.
+
+## License
+
+MIT (`LICENSE`)

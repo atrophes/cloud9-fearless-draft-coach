@@ -1,0 +1,532 @@
+"""Unit, invariant, GRID-ingestion, and HTTP integration tests for FearlessCoach."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import threading
+import urllib.error
+import urllib.request
+
+import pytest
+
+from src.demo import run_demo
+from src.fearless_engine import (
+    CHAMPION_CATALOG,
+    DRAFT_SEQUENCE,
+    DraftError,
+    FearlessSeriesState,
+    analyze_comp_profile,
+    analyze_pool_pinches,
+    build_role_depth_summary,
+    evaluate_draft_matchup,
+    export_scouting_brief,
+    recommend_next_actions,
+    solve_role_coverage,
+)
+from src.grid_ingest import GridScoutingStore, classify_rift_zone, generate_sample_series_jsonl
+from src.server import create_server
+
+
+def _complete_single_game(series: FearlessSeriesState) -> list[str]:
+    picks: list[str] = []
+    for slot, side, action in DRAFT_SEQUENCE:
+        turn = series.current_turn
+        assert turn == (slot, side, action)
+        avail = series.available_champions()
+        champ = avail[0]
+        series.apply_action(side, action, champ)
+        if action == "pick":
+            picks.append(champ)
+    return picks
+
+
+def test_draft_sequence_and_fearless_game5_lockout() -> None:
+    series = FearlessSeriesState(best_of=5)
+    all_locked: list[str] = []
+    for game_num in range(1, 5):
+        assert series.current_game == game_num
+        game1_picks = _complete_single_game(series)
+        assert len(game1_picks) == 10
+        assert series.is_game_draft_complete
+        all_locked.extend(game1_picks)
+        series.advance_game()
+        # Bans reset between games, while all prior picks stay locked.
+        assert series.current_bans == {"blue": [], "red": []}
+        assert len(series.series_locked_picks) == 10 * game_num
+
+    # Entering Game 5 of a Bo5: exactly 40 champions are locked before 10 bans.
+    assert series.current_game == 5
+    assert len(series.series_locked_picks) == 40
+    assert len(series.available_champions()) == len(CHAMPION_CATALOG) - 40
+
+    # Prior game picks cannot be picked OR banned in Game 5.
+    with pytest.raises(DraftError) as exc_info:
+        series.apply_action("blue", "ban", all_locked[0])
+    assert exc_info.value.code == "fearless_locked"
+
+
+def test_bans_reset_across_games_and_turn_guards() -> None:
+    series = FearlessSeriesState(best_of=3)
+    # B1 blue bans Azir; B2 red bans Vi
+    series.apply_action("blue", "ban", "Azir")
+    with pytest.raises(DraftError) as wrong_side:
+        series.apply_action("blue", "ban", "Vi")
+    assert wrong_side.value.code == "wrong_side"
+
+    with pytest.raises(DraftError) as dup_ban:
+        series.apply_action("red", "ban", "Azir")
+    assert dup_ban.value.code == "already_banned"
+
+    # Finish rest of Game 1 without picking Azir.
+    while not series.is_game_draft_complete:
+        _, side, action = series.current_turn  # type: ignore[misc]
+        champ = next(c for c in series.available_champions() if c != "Azir")
+        series.apply_action(side, action, champ)
+
+    series.advance_game()
+    # Azir was only banned in Game 1, NOT picked -> available in Game 2!
+    assert "Azir" in series.available_champions()
+    series.apply_action("blue", "ban", "Azir")
+
+
+def test_grid_jsonl_ingestion_undo_and_spatial_zones() -> None:
+    assert classify_rift_zone(3000, 12000) == "top"
+    assert classify_rift_zone(12000, 3000) == "bot"
+    assert classify_rift_zone(7500, 7500) == "mid"
+    assert classify_rift_zone(1000, 1000) == "base"
+
+    store = GridScoutingStore(":memory:")
+    summary = store.ingest_jsonl_lines(generate_sample_series_jsonl())
+    assert summary.series_count == 4
+    assert summary.games_count == 9
+    assert summary.undo_actions_count == 1  # Teemo ban reverted by team-!banned-character
+
+    reverted_row = store.conn.execute(
+        "SELECT reverted FROM draft_actions WHERE champion = 'Teemo'"
+    ).fetchone()
+    assert reverted_row is not None and reverted_row["reverted"] == 1
+
+    macro = store.get_team_macro_profile("apex-horizon")
+    assert macro["games_analyzed"] == 5
+    assert macro["early_jungle_proximity"]["top_pct"] > 0.0
+    assert 0.0 <= macro["first_dragon_rate"] <= 1.0
+    store.close()
+
+
+def test_pool_squeeze_and_pinch_alerts() -> None:
+    store = GridScoutingStore(":memory:")
+    store.ingest_jsonl_lines(generate_sample_series_jsonl())
+    opp_pool = store.get_team_champion_pool("apex-horizon")
+    series = FearlessSeriesState(best_of=5)
+
+    # Simulate locking almost all of opponent's comfort top pool.
+    top_champions = [e["champion"] for e in opp_pool["top"]]
+    series.series_locked_picks.extend(top_champions[:-1])
+    pinches = analyze_pool_pinches(opp_pool, series.unavailable_champions())
+    assert any(p["role"] == "top" and p["severity"] == "critical" for p in pinches)
+
+    recs = recommend_next_actions(series, opponent_pool=opp_pool, top_k=5)
+    assert len(recs) == 5
+    assert recs[0]["score"] >= recs[1]["score"]
+    store.close()
+
+
+def test_demo_throughput_and_outputs() -> None:
+    res = run_demo()
+    assert res["game3_fearless_locked_count"] == 20
+    assert res["recommendation_throughput"]["recs_per_sec"] > 1000.0  # type: ignore[index]
+
+
+def test_http_workstation_end_to_end() -> None:
+    server, app = create_server("127.0.0.1", 0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        html_body = urllib.request.urlopen(f"{base}/", timeout=5).read().decode("utf-8")
+        assert "FearlessCoach" in html_body
+        assert "Summoner's Rift" in html_body
+
+        st = json.loads(urllib.request.urlopen(f"{base}/api/state?opp=apex-horizon", timeout=5).read())
+        assert st["draft"]["current_game"] == 1
+        assert len(st["recommendations"]) == 6
+
+        req = urllib.request.Request(
+            f"{base}/api/draft/auto-step",
+            data=json.dumps({"opp": "apex-horizon"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        step = json.loads(urllib.request.urlopen(req, timeout=5).read())
+        assert step["draft"]["step_index"] == 1
+
+        # Invalid duplicate ban returns HTTP 400 with structured error.
+        bad_req = urllib.request.Request(
+            f"{base}/api/draft/action",
+            data=json.dumps(
+                {"side": "red", "action": "ban", "champion": step["entry"]["champion"]}
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as http_err:
+            urllib.request.urlopen(bad_req, timeout=5)
+        assert http_err.value.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        app.store.close()
+
+
+def test_undo_comp_profile_and_brief_export() -> None:
+    series = FearlessSeriesState(best_of=3)
+    with pytest.raises(DraftError) as empty_undo:
+        series.undo_last_action()
+    assert empty_undo.value.code == "nothing_to_undo"
+
+    series.apply_action("blue", "ban", "Azir")
+    series.apply_action("red", "ban", "Vi")
+    reverted = series.undo_last_action()
+    assert reverted["champion"] == "Vi"
+    assert series.step_index == 1
+    assert "Vi" in series.available_champions()
+
+    comp = analyze_comp_profile(["Azir", "Orianna", "Syndra"])
+    assert comp["damage"]["AP"] == 3
+    assert any("frontline" in w.lower() for w in comp["warnings"])
+    assert any("ap skew" in w.lower() for w in comp["warnings"])
+
+    store = GridScoutingStore(":memory:")
+    store.ingest_jsonl_lines(generate_sample_series_jsonl())
+    opp_pool = store.get_team_champion_pool("apex-horizon")
+    macro = store.get_team_macro_profile("apex-horizon")
+    pinches = analyze_pool_pinches(opp_pool, series.unavailable_champions())
+    recs = recommend_next_actions(series, opponent_pool=opp_pool, top_k=3)
+    brief = export_scouting_brief(series, "Apex Horizon", macro, pinches, recs)
+    assert "Bo3: Vanguard Five vs Apex Horizon" in brief
+    assert "Top Recommended Actions" in brief
+    store.close()
+
+
+def test_v02_endpoints_undo_grid_ingest_brief_and_metrics() -> None:
+    server, app = create_server("127.0.0.1", 0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        health = json.loads(urllib.request.urlopen(f"{base}/healthz", timeout=5).read())
+        assert health["ok"] is True and health["version"] == "0.4.0"
+        assert health["catalog_size"] >= 68
+
+        # Auto-step then undo via POST /api/draft/undo.
+        req_step = urllib.request.Request(
+            f"{base}/api/draft/auto-step",
+            data=json.dumps({"opp": "apex-horizon"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        urllib.request.urlopen(req_step, timeout=5)
+        req_undo = urllib.request.Request(
+            f"{base}/api/draft/undo",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        undone = json.loads(urllib.request.urlopen(req_undo, timeout=5).read())
+        assert undone["draft"]["step_index"] == 0
+
+        # Reset as Bo3.
+        req_bo3 = urllib.request.Request(
+            f"{base}/api/draft/reset",
+            data=json.dumps({"opp": "apex-horizon", "best_of": 3}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        bo3 = json.loads(urllib.request.urlopen(req_bo3, timeout=5).read())
+        assert bo3["draft"]["best_of"] == 3 and bo3["draft"]["max_games"] == 3
+
+        # Ingest custom GRID JSONL line adding a fresh opponent team.
+        custom_line = json.dumps(
+            {
+                "seriesId": "custom-99",
+                "sequenceNumber": 1,
+                "seriesState": {
+                    "includesFullState": True,
+                    "tournament": "LTA Split",
+                    "format": "Bo3",
+                    "teams": [
+                        {"id": "vanguard-five", "name": "Vanguard Five"},
+                        {"id": "nova-pulse", "name": "Nova Pulse"},
+                    ],
+                    "games": [{"number": 1}],
+                },
+                "events": [
+                    {
+                        "type": "team-picked-character",
+                        "gameNumber": 1,
+                        "gameClockSec": 120,
+                        "actor": {"teamId": "nova-pulse", "side": "red", "playerId": "np-mid"},
+                        "target": {"name": "Azir", "role": "mid"},
+                    }
+                ],
+            }
+        )
+        req_ingest = urllib.request.Request(
+            f"{base}/api/grid/ingest",
+            data=json.dumps({"jsonl": custom_line}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        ingested = json.loads(urllib.request.urlopen(req_ingest, timeout=5).read())
+        assert ingested["summary"]["draft_actions_count"] == 1
+        assert any(t["team_id"] == "nova-pulse" for t in ingested["teams"])
+
+        # Malformed JSONL returns HTTP 400.
+        bad_ingest = urllib.request.Request(
+            f"{base}/api/grid/ingest",
+            data=json.dumps({"jsonl": "{bad-json"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as bad_err:
+            urllib.request.urlopen(bad_ingest, timeout=5)
+        assert bad_err.value.code == 400
+
+        brief_json = json.loads(urllib.request.urlopen(f"{base}/api/export/brief?opp=nova-pulse", timeout=5).read())
+        assert "Nova Pulse" in brief_json["markdown"]
+        brief_md = urllib.request.urlopen(f"{base}/api/export/brief?opp=nova-pulse&format=md", timeout=5).read().decode("utf-8")
+        assert brief_md.startswith("# FearlessCoach Game-Prep Brief")
+
+        metrics_txt = urllib.request.urlopen(f"{base}/metrics", timeout=5).read().decode("utf-8")
+        assert "fearlesscoach_http_requests_total" in metrics_txt
+        assert "fearlesscoach_grid_ingests_total 2" in metrics_txt
+
+        # Verify v0.3.0 matchup telemetry & role depth in HTTP endpoints.
+        st_v3 = json.loads(urllib.request.urlopen(f"{base}/api/state?opp=apex-horizon", timeout=5).read())
+        assert "matchup" in st_v3 and "blue_win_prob" in st_v3["matchup"]
+        assert "champion_roles" in st_v3 and len(st_v3["champion_roles"]) == len(CHAMPION_CATALOG)
+
+        scout_v3 = json.loads(urllib.request.urlopen(f"{base}/api/scout?team_id=apex-horizon", timeout=5).read())
+        assert len(scout_v3["role_depth"]) == 5
+        assert "top_target_bans_against" in scout_v3["macro"]
+
+        # Oversized POST > 1 MiB fails closed with HTTP 413.
+        oversized_req = urllib.request.Request(
+            f"{base}/api/grid/ingest",
+            data=b"x" * (1_048_576 + 16),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as err_413:
+            urllib.request.urlopen(oversized_req, timeout=5)
+        assert err_413.value.code == 413
+    finally:
+        server.shutdown()
+        server.server_close()
+        app.store.close()
+
+
+def test_role_coverage_solver_idempotent_ingest_and_matchup_edge() -> None:
+    # Flex picks (Rumble top/mid, Taliyah mid/jungle, Neeko mid/support) resolve 3 distinct roles.
+    cov = solve_role_coverage(["Rumble", "Taliyah", "Neeko"])
+    assert len(cov["assigned"]) == 3
+    assert cov["unassigned"] == []
+    assert sorted(cov["open_roles"]) == ["bot", "top"] or len(cov["open_roles"]) == 2
+
+    # Role clash detection when 2 pure-bot champions are drafted together.
+    comp_clash = analyze_comp_profile(["Varus", "Kalista"])
+    assert any("Role clash" in w for w in comp_clash["warnings"])
+
+    # Matchup evaluation favors balanced comp with synergies over role-clashing draft.
+    mu = evaluate_draft_matchup(["Ornn", "Vi", "Azir", "Kai'Sa", "Rell"], ["Varus", "Kalista"])
+    assert mu["blue_win_prob"] > 50.0 and "Blue favored" in mu["edge_label"]
+
+    # Idempotent GRID re-ingest produces zero duplicate rows and tracks per-champion win rates + target bans.
+    store = GridScoutingStore(":memory:")
+    lines = generate_sample_series_jsonl()
+    first = store.ingest_jsonl_lines(lines)
+    second = store.ingest_jsonl_lines(lines)
+    assert first.draft_actions_count > 0
+    assert second.draft_actions_count == 0
+    assert second.skipped_duplicates > 0
+
+    opp_pool = store.get_team_champion_pool("apex-horizon")
+    depth = build_role_depth_summary(opp_pool, set())
+    assert len(depth) == 5
+    assert all("win_rate" in entry for role_entries in opp_pool.values() for entry in role_entries)
+    assert len(store.get_team_target_bans("apex-horizon")) > 0
+
+    # Pick recommendations penalize champions that cannot fill open roles when bot/support remain open.
+    series = FearlessSeriesState(best_of=5)
+    for slot, side, action in DRAFT_SEQUENCE[:6]:
+        series.apply_action(side, action, series.available_champions()[-1])
+    # P1 blue picks top, P2/P3 red pick top+jungle, P4/P5 blue pick jungle+mid -> open for blue are bot/support.
+    series.apply_action("blue", "pick", "Aatrox")
+    series.apply_action("red", "pick", "Renekton")
+    series.apply_action("red", "pick", "Sejuani")
+    series.apply_action("blue", "pick", "Vi")
+    series.apply_action("blue", "pick", "Azir")
+    # Advance through P6, B7-B10, P7 so Blue P8 faces open_roles = ['bot', 'support'].
+    for slot, side, action in DRAFT_SEQUENCE[11:17]:
+        champ = next(
+            c for c in series.available_champions()
+            if c not in ("Varus", "Kai'Sa", "Nautilus", "Rell")
+        )
+        series.apply_action(side, action, champ)
+    recs = recommend_next_actions(series, opponent_pool=opp_pool, top_k=10)
+    assert recs[0]["breakdown"]["role_fit"] > 0
+    store.close()
+
+
+def test_side_swap_series_score_and_snapshot_winner() -> None:
+    series = FearlessSeriesState(
+        best_of=5,
+        blue_team="Vanguard Five",
+        red_team="Apex Horizon",
+        blue_team_id="c9-vanguard",
+        red_team_id="apex-horizon",
+    )
+    swapped = series.swap_sides()
+    assert swapped["blue_team_id"] == "apex-horizon"
+    assert swapped["red_team_id"] == "c9-vanguard"
+
+    series.apply_action("blue", "ban", "Azir")
+    with pytest.raises(DraftError) as mid_swap:
+        series.swap_sides()
+    assert mid_swap.value.code == "cannot_swap_mid_draft"
+
+    while not series.is_game_draft_complete:
+        _, side, action = series.current_turn  # type: ignore[misc]
+        series.apply_action(side, action, series.available_champions()[0])
+    series.advance_game(winner_side="blue")
+    # Blue side won Game 1 while Apex Horizon was on Blue -> apex-horizon has 1 win.
+    assert series.series_score == {"blue": 1, "red": 0}
+    series.swap_sides()  # Game 2 side swap -> Vanguard Five returns to Blue; Apex Horizon on Red retains its 1 win!
+    assert series.series_score == {"blue": 0, "red": 1}
+
+    # Verify GRID snapshot games[].winnerTeamId is parsed into win rates.
+    store = GridScoutingStore(":memory:")
+    snap_line = json.dumps(
+        {
+            "seriesId": "snap-win-1",
+            "sequenceNumber": 1,
+            "seriesState": {
+                "includesFullState": True,
+                "tournament": "LTA Split",
+                "format": "Bo3",
+                "teams": [{"id": "alpha", "name": "Alpha"}, {"id": "beta", "name": "Beta"}],
+                "games": [{"number": 1, "clockSec": 1920, "winnerTeamId": "alpha"}],
+            },
+            "events": [
+                {
+                    "type": "team-picked-character",
+                    "gameNumber": 1,
+                    "gameClockSec": 60,
+                    "actor": {"teamId": "alpha", "side": "blue", "playerId": "a-mid"},
+                    "target": {"name": "Viktor", "role": "mid"},
+                }
+            ],
+        }
+    )
+    store.ingest_jsonl_lines([snap_line])
+    alpha_pool = store.get_team_champion_pool("alpha")
+    assert alpha_pool["mid"][0]["champion"] == "Viktor"
+    assert alpha_pool["mid"][0]["win_rate"] == 1.0
+    store.close()
+
+
+def test_symmetric_pool_squeeze_and_ally_comfort() -> None:
+    series = FearlessSeriesState(best_of=5)
+    # Advance past B1 (Blue ban) to B2 (Red ban).
+    series.apply_action("blue", "ban", "Aatrox")
+    assert series.current_turn == ("B2", "red", "ban")
+
+    blue_pool = {"mid": [{"champion": "Viktor", "picks": 5, "wins": 5, "win_rate": 1.0}]}
+    red_pool = {"mid": [{"champion": "Mel", "picks": 5, "wins": 5, "win_rate": 1.0}]}
+
+    # On Red's ban turn, Red must squeeze Blue's pool (Viktor), not Red's own (Mel).
+    recs_ban = recommend_next_actions(series, opponent_pool=blue_pool, top_k=5, ally_pool=red_pool)
+    assert recs_ban[0]["champion"] == "Viktor"
+    assert recs_ban[0]["breakdown"]["pool_squeeze"] > 0
+
+    # On a pick turn with ally_pool, ally comfort adds a non-zero breakdown bonus.
+    for slot, side, action in DRAFT_SEQUENCE[1:6]:
+        champ = next(c for c in series.available_champions() if c not in ("Mel", "Viktor"))
+        series.apply_action(side, action, champ)
+    assert series.current_turn == ("P1", "blue", "pick")
+    recs_pick = recommend_next_actions(series, opponent_pool=red_pool, top_k=20, ally_pool=blue_pool)
+    viktor_rec = next(r for r in recs_pick if r["champion"] == "Viktor")
+    assert viktor_rec["breakdown"]["ally_comfort"] > 0
+
+
+def test_concurrent_http_burst_and_v04_endpoints() -> None:
+    server, app = create_server("127.0.0.1", 0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # Swap sides via POST /api/draft/swap-sides before B1.
+        swap_req = urllib.request.Request(
+            f"{base}/api/draft/swap-sides",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        swapped = json.loads(urllib.request.urlopen(swap_req, timeout=5).read())
+        assert swapped["draft"]["blue_team_id"] == "apex-horizon"
+
+        # Invalid best_of returns clean HTTP 400 instead of 500.
+        bad_reset = urllib.request.Request(
+            f"{base}/api/draft/reset",
+            data=json.dumps({"best_of": "not-an-int"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as reset_err:
+            urllib.request.urlopen(bad_reset, timeout=5)
+        assert reset_err.value.code == 400
+
+        # Idempotent re-ingest exposes skipped_duplicates > 0.
+        sample_line = generate_sample_series_jsonl()[0]
+        dup_req = urllib.request.Request(
+            f"{base}/api/grid/ingest",
+            data=json.dumps({"jsonl": sample_line}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        dup_res = json.loads(urllib.request.urlopen(dup_req, timeout=5).read())
+        assert "skipped_duplicates" in dup_res["summary"]
+
+        # GET /api/export/series returns complete v0.4.0 JSON snapshot.
+        exp = json.loads(urllib.request.urlopen(f"{base}/api/export/series", timeout=5).read())
+        assert exp["version"] == "0.4.0" and exp["catalog_size"] >= 68
+
+        # 20-thread concurrent HTTP burst across reads and writes must succeed cleanly.
+        def worker(idx: int) -> int:
+            if idx % 4 == 0:
+                r = urllib.request.urlopen(f"{base}/api/state?opp=apex-horizon", timeout=5)
+            elif idx % 4 == 1:
+                r = urllib.request.urlopen(f"{base}/api/scout?team_id=apex-horizon", timeout=5)
+            elif idx % 4 == 2:
+                r = urllib.request.urlopen(f"{base}/metrics", timeout=5)
+            else:
+                req = urllib.request.Request(
+                    f"{base}/api/draft/auto-step",
+                    data=json.dumps({"opp": "apex-horizon"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                r = urllib.request.urlopen(req, timeout=5)
+            return int(r.status)
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            statuses = list(pool.map(worker, range(20)))
+        assert all(s == 200 for s in statuses)
+    finally:
+        server.shutdown()
+        server.server_close()
+        app.store.close()

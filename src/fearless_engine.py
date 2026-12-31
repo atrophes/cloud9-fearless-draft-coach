@@ -1,0 +1,752 @@
+"""Official Bo3/Bo5 Fearless Draft state machine and Pool-Squeeze recommender."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+from typing import Any
+
+
+# Standard 20-step competitive LoL draft sequence (per game).
+DRAFT_SEQUENCE: tuple[tuple[str, str, str], ...] = (
+    # Phase 1 Bans (6)
+    ("B1", "blue", "ban"),
+    ("B2", "red", "ban"),
+    ("B3", "blue", "ban"),
+    ("B4", "red", "ban"),
+    ("B5", "blue", "ban"),
+    ("B6", "red", "ban"),
+    # Phase 1 Picks (6)
+    ("P1", "blue", "pick"),
+    ("P2", "red", "pick"),
+    ("P3", "red", "pick"),
+    ("P4", "blue", "pick"),
+    ("P5", "blue", "pick"),
+    ("P6", "red", "pick"),
+    # Phase 2 Bans (4)
+    ("B7", "red", "ban"),
+    ("B8", "blue", "ban"),
+    ("B9", "red", "ban"),
+    ("B10", "blue", "ban"),
+    # Phase 2 Picks (4)
+    ("P7", "red", "pick"),
+    ("P8", "blue", "pick"),
+    ("P9", "blue", "pick"),
+    ("P10", "red", "pick"),
+)
+
+
+@dataclass(frozen=True)
+class ChampionMeta:
+    name: str
+    roles: tuple[str, ...]
+    damage_type: str  # "AD", "AP", "Mixed"
+    tags: tuple[str, ...]  # e.g., ("frontline", "engage", "poke", "scaling")
+    base_power: float
+    counters: tuple[str, ...] = ()
+    synergies: tuple[str, ...] = ()
+
+
+# Clean-room competitive champion catalog (roles, damage profiles, tags, interactions).
+CHAMPION_CATALOG: dict[str, ChampionMeta] = {
+    "K'Sante": ChampionMeta("K'Sante", ("top",), "AD", ("frontline", "skirmish"), 8.6, counters=("Rumble", "Gnar"), synergies=("Orianna", "Kai'Sa")),
+    "Rumble": ChampionMeta("Rumble", ("top", "mid"), "AP", ("teamfight", "aoe"), 8.8, counters=("Ornn", "Aatrox"), synergies=("Jarvan IV", "Sejuani", "Varus")),
+    "Ambessa": ChampionMeta("Ambessa", ("top", "mid"), "AD", ("dive", "skirmish"), 8.9, counters=("Gnar", "K'Sante"), synergies=("Orianna", "Rell")),
+    "Aatrox": ChampionMeta("Aatrox", ("top",), "AD", ("frontline", "teamfight"), 8.4, counters=("K'Sante",), synergies=("Sejuani", "Orianna")),
+    "Gnar": ChampionMeta("Gnar", ("top",), "AD", ("frontline", "engage"), 8.5, counters=("Ornn", "Renekton"), synergies=("Azir", "Neeko")),
+    "Renekton": ChampionMeta("Renekton", ("top",), "AD", ("frontline", "skirmish"), 8.1, counters=("Ambessa",), synergies=("Sejuani", "Taliyah")),
+    "Jax": ChampionMeta("Jax", ("top", "jungle"), "Mixed", ("split", "dive"), 8.4, counters=("Aatrox",), synergies=("Orianna", "Rakan")),
+    "Ornn": ChampionMeta("Ornn", ("top",), "Mixed", ("frontline", "engage", "scaling"), 8.2, counters=(), synergies=("Azir", "Jhin", "Hwei")),
+    "Camille": ChampionMeta("Camille", ("top",), "AD", ("dive", "pick"), 8.0, counters=("Gnar",), synergies=("Galio", "Taliyah")),
+    "Poppy": ChampionMeta("Poppy", ("jungle", "support", "top"), "AD", ("frontline", "disengage"), 8.7, counters=("Vi", "Wukong", "Ambessa", "Rell"), synergies=("Azir", "Varus")),
+    "Skarner": ChampionMeta("Skarner", ("jungle", "top"), "Mixed", ("frontline", "engage"), 8.9, counters=("Viego",), synergies=("Orianna", "Caitlyn", "Hwei")),
+    "Vi": ChampionMeta("Vi", ("jungle",), "AD", ("dive", "engage"), 8.6, counters=("Azir", "Kai'Sa"), synergies=("Ahri", "Taliyah", "Kai'Sa")),
+    "Sejuani": ChampionMeta("Sejuani", ("jungle",), "AP", ("frontline", "engage"), 8.3, counters=(), synergies=("Yone", "Renekton", "Jax", "Aatrox")),
+    "Maokai": ChampionMeta("Maokai", ("jungle", "support"), "AP", ("frontline", "engage", "vision"), 8.5, counters=("Skarner",), synergies=("Varus", "Jhin", "Jayce")),
+    "Wukong": ChampionMeta("Wukong", ("jungle", "top"), "AD", ("dive", "teamfight"), 8.2, counters=("Vi",), synergies=("Orianna", "Rell")),
+    "Xin Zhao": ChampionMeta("Xin Zhao", ("jungle",), "AD", ("skirmish", "frontline"), 8.3, counters=("Lillia",), synergies=("Orianna", "Ahri")),
+    "Viego": ChampionMeta("Viego", ("jungle",), "AD", ("skirmish", "reset"), 8.4, counters=(), synergies=("Leona", "Taliyah")),
+    "Nocturne": ChampionMeta("Nocturne", ("jungle",), "AD", ("dive", "pick"), 8.1, counters=("Hwei", "Caitlyn"), synergies=("Orianna", "Neeko")),
+    "Lillia": ChampionMeta("Lillia", ("jungle",), "AP", ("aoe", "scaling"), 8.0, counters=("Skarner", "Ornn"), synergies=("Yone", "Rell")),
+    "Azir": ChampionMeta("Azir", ("mid",), "AP", ("scaling", "engage", "dps"), 9.0, counters=("Corki",), synergies=("Gnar", "Skarner", "Rell")),
+    "Orianna": ChampionMeta("Orianna", ("mid",), "AP", ("teamfight", "control"), 8.7, counters=("Azir",), synergies=("Vi", "Wukong", "Nocturne", "Ambessa")),
+    "Taliyah": ChampionMeta("Taliyah", ("mid", "jungle"), "AP", ("control", "roam"), 8.6, counters=("Sylas", "Vi"), synergies=("Renekton", "Vi", "Camille")),
+    "Yone": ChampionMeta("Yone", ("mid", "top"), "Mixed", ("dive", "skirmish", "scaling"), 8.7, counters=("Hwei", "Syndra"), synergies=("Sejuani", "Rell", "Lillia")),
+    "Aurora": ChampionMeta("Aurora", ("mid", "top"), "AP", ("teamfight", "dive"), 8.8, counters=("Orianna",), synergies=("Skarner", "Jarvan IV")),
+    "Sylas": ChampionMeta("Sylas", ("mid", "top"), "AP", ("skirmish", "dive"), 8.3, counters=("Ornn", "Alistar", "Leona"), synergies=("Sejuani", "Vi")),
+    "Ahri": ChampionMeta("Ahri", ("mid",), "AP", ("pick", "roam"), 8.4, counters=("Taliyah",), synergies=("Vi", "Xin Zhao")),
+    "Corki": ChampionMeta("Corki", ("mid", "bot"), "AD", ("poke", "scaling"), 8.5, counters=(), synergies=("Maokai", "Sejuani")),
+    "Neeko": ChampionMeta("Neeko", ("mid", "support"), "AP", ("engage", "teamfight"), 8.3, counters=("Leona",), synergies=("Nocturne", "Kalista")),
+    "Hwei": ChampionMeta("Hwei", ("mid", "bot"), "AP", ("poke", "control"), 8.2, counters=("Syndra",), synergies=("Skarner", "Jhin")),
+    "Syndra": ChampionMeta("Syndra", ("mid",), "AP", ("pick", "control"), 8.2, counters=("Orianna",), synergies=("Sejuani", "Nautilus")),
+    "Varus": ChampionMeta("Varus", ("bot",), "Mixed", ("poke", "engage"), 8.9, counters=("Kalista",), synergies=("Rell", "Poppy", "Maokai")),
+    "Kalista": ChampionMeta("Kalista", ("bot",), "AD", ("lane", "skirmish"), 8.7, counters=("Jhin",), synergies=("Renata Glasc", "Neeko", "Alistar")),
+    "Kai'Sa": ChampionMeta("Kai'Sa", ("bot",), "Mixed", ("dive", "scaling"), 8.8, counters=(), synergies=("Nautilus", "Rell", "Vi")),
+    "Ashe": ChampionMeta("Ashe", ("bot", "support"), "AD", ("engage", "utility"), 8.6, counters=("Kai'Sa",), synergies=("Braum", "Poppy")),
+    "Ezreal": ChampionMeta("Ezreal", ("bot",), "Mixed", ("poke", "safe"), 8.5, counters=("Nautilus", "Leona"), synergies=("Karma", "Leona")),
+    "Jhin": ChampionMeta("Jhin", ("bot",), "AD", ("pick", "utility"), 8.4, counters=(), synergies=("Hwei", "Leona", "Maokai")),
+    "Xayah": ChampionMeta("Xayah", ("bot",), "AD", ("scaling", "disengage"), 8.3, counters=("Vi", "Nocturne"), synergies=("Rakan",)),
+    "Lucian": ChampionMeta("Lucian", ("bot", "mid"), "AD", ("lane", "skirmish"), 8.2, counters=(), synergies=("Nami", "Braum")),
+    "Caitlyn": ChampionMeta("Caitlyn", ("bot",), "AD", ("poke", "siege"), 8.1, counters=("Kai'Sa",), synergies=("Lux", "Skarner")),
+    "Ziggs": ChampionMeta("Ziggs", ("bot", "mid"), "AP", ("siege", "poke"), 7.9, counters=("Caitlyn",), synergies=("Sejuani", "Leona")),
+    "Rell": ChampionMeta("Rell", ("support", "jungle"), "AP", ("frontline", "engage"), 8.9, counters=("Leona",), synergies=("Azir", "Kai'Sa", "Yone", "Rumble")),
+    "Nautilus": ChampionMeta("Nautilus", ("support",), "AP", ("frontline", "pick", "engage"), 8.6, counters=(), synergies=("Kai'Sa", "Varus")),
+    "Leona": ChampionMeta("Leona", ("support",), "AP", ("frontline", "engage"), 8.5, counters=("Ezreal",), synergies=("Jhin", "Hwei")),
+    "Alistar": ChampionMeta("Alistar", ("support",), "AP", ("frontline", "engage"), 8.4, counters=("Rell", "Nautilus"), synergies=("Kalista", "Orianna")),
+    "Braum": ChampionMeta("Braum", ("support",), "AP", ("frontline", "disengage"), 8.4, counters=("Nautilus", "Ornn"), synergies=("Ashe", "Lucian")),
+    "Renata Glasc": ChampionMeta("Renata Glasc", ("support",), "AP", ("disengage", "teamfight"), 8.5, counters=("Alistar", "Leona", "Rell"), synergies=("Kalista", "Varus")),
+    "Rakan": ChampionMeta("Rakan", ("support",), "AP", ("engage", "roam"), 8.3, counters=(), synergies=("Xayah", "Jax")),
+    "Karma": ChampionMeta("Karma", ("support", "mid"), "AP", ("poke", "lane"), 8.1, counters=(), synergies=("Ezreal", "Caitlyn")),
+    "Nami": ChampionMeta("Nami", ("support",), "AP", ("lane", "disengage"), 8.0, counters=(), synergies=("Lucian",)),
+    "Milio": ChampionMeta("Milio", ("support",), "AP", ("disengage", "scaling"), 7.9, counters=("Leona", "Nautilus"), synergies=("Jhin", "Ashe")),
+    "Lux": ChampionMeta("Lux", ("support", "mid"), "AP", ("poke", "siege"), 7.8, counters=(), synergies=("Caitlyn",)),
+    "Galio": ChampionMeta("Galio", ("mid", "support"), "AP", ("frontline", "engage"), 8.2, counters=("Rumble", "Aurora"), synergies=("Camille", "Vi")),
+    "Jarvan IV": ChampionMeta("Jarvan IV", ("jungle",), "AD", ("engage", "frontline"), 8.1, counters=(), synergies=("Rumble", "Aurora", "Orianna")),
+    "Jayce": ChampionMeta("Jayce", ("top", "mid"), "AD", ("poke", "skirmish"), 8.3, counters=("K'Sante",), synergies=("Maokai", "Sejuani")),
+    "Tristana": ChampionMeta("Tristana", ("mid", "bot"), "AD", ("siege", "skirmish"), 8.2, counters=("Azir",), synergies=("Rell", "Leona")),
+    "Viktor": ChampionMeta("Viktor", ("mid",), "AP", ("control", "scaling", "teamfight"), 8.5, counters=("Orianna",), synergies=("Sejuani", "Jarvan IV")),
+    "Mel": ChampionMeta("Mel", ("mid", "support"), "AP", ("poke", "control"), 8.4, counters=("Syndra",), synergies=("Vi", "Rell")),
+    "Smolder": ChampionMeta("Smolder", ("bot", "mid"), "Mixed", ("scaling", "poke"), 8.3, counters=("Caitlyn",), synergies=("Maokai", "Braum")),
+    "Zeri": ChampionMeta("Zeri", ("bot",), "AD", ("scaling", "teamfight"), 8.4, counters=("Lucian",), synergies=("Rakan", "Yuumi", "Rell")),
+    "Sivir": ChampionMeta("Sivir", ("bot",), "AD", ("teamfight", "scaling"), 8.2, counters=("Kai'Sa",), synergies=("Nautilus", "Karma")),
+    "Miss Fortune": ChampionMeta("Miss Fortune", ("bot",), "AD", ("teamfight", "lane"), 8.3, counters=("Kalista",), synergies=("Leona", "Rell", "Amumu")),
+    "Gragas": ChampionMeta("Gragas", ("top", "jungle", "mid"), "AP", ("frontline", "disengage"), 8.4, counters=("Jax", "Camille"), synergies=("Yasuo", "Kai'Sa")),
+    "Kennen": ChampionMeta("Kennen", ("top",), "AP", ("teamfight", "engage"), 8.2, counters=("Gnar",), synergies=("Sejuani", "Jarvan IV")),
+    "Lee Sin": ChampionMeta("Lee Sin", ("jungle",), "AD", ("skirmish", "pick"), 8.5, counters=("Lillia",), synergies=("Orianna", "Syndra")),
+    "Elise": ChampionMeta("Elise", ("jungle", "support"), "AP", ("dive", "pick"), 8.1, counters=("Nocturne",), synergies=("Renekton", "Jayce")),
+    "Pantheon": ChampionMeta("Pantheon", ("top", "jungle", "support"), "AD", ("pick", "roam"), 8.3, counters=("Azir",), synergies=("Taliyah", "Kai'Sa")),
+    "Thresh": ChampionMeta("Thresh", ("support",), "AP", ("pick", "disengage"), 8.4, counters=("Leona", "Nautilus"), synergies=("Aphelios", "Kalista", "Jhin")),
+    "Bard": ChampionMeta("Bard", ("support",), "AP", ("roam", "engage"), 8.2, counters=("Braum",), synergies=("Caitlyn", "Ezreal")),
+}
+
+
+@dataclass
+class DraftError(ValueError):
+    code: str
+    message: str
+
+    def __str__(self) -> str:
+        return f"[{self.code}] {self.message}"
+
+
+@dataclass
+class FearlessSeriesState:
+    """Authoritative Bo3/Bo5 Fearless Draft state across Games 1..N."""
+
+    best_of: int = 5
+    blue_team: str = "Vanguard Five"
+    red_team: str = "Apex Horizon"
+    blue_team_id: str = "c9-vanguard"
+    red_team_id: str = "apex-horizon"
+    current_game: int = 1
+    series_locked_picks: list[str] = field(default_factory=list)
+    completed_games: list[dict[str, Any]] = field(default_factory=list)
+    current_bans: dict[str, list[str]] = field(default_factory=lambda: {"blue": [], "red": []})
+    current_picks: dict[str, list[str]] = field(default_factory=lambda: {"blue": [], "red": []})
+    history: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def max_games(self) -> int:
+        return 3 if self.best_of == 3 else 5
+
+    @property
+    def series_score(self) -> dict[str, int]:
+        """Count completed map wins by team_id (or fallback side if unscored)."""
+        blue_wins = 0
+        red_wins = 0
+        for g in self.completed_games:
+            winner_id = g.get("winner_team_id")
+            if winner_id == self.blue_team_id:
+                blue_wins += 1
+            elif winner_id == self.red_team_id:
+                red_wins += 1
+            elif winner_id is None:
+                ws = g.get("winner_side")
+                if ws == "blue":
+                    blue_wins += 1
+                elif ws == "red":
+                    red_wins += 1
+        return {"blue": blue_wins, "red": red_wins}
+
+    @property
+    def step_index(self) -> int:
+        return len(self.history)
+
+    @property
+    def is_game_draft_complete(self) -> bool:
+        return self.step_index >= len(DRAFT_SEQUENCE)
+
+    @property
+    def current_turn(self) -> tuple[str, str, str] | None:
+        if self.is_game_draft_complete:
+            return None
+        return DRAFT_SEQUENCE[self.step_index]
+
+    def unavailable_champions(self) -> set[str]:
+        """Champions locked by Fearless Draft (prior games) OR already banned/picked in this game."""
+        return (
+            set(self.series_locked_picks)
+            | set(self.current_bans["blue"])
+            | set(self.current_bans["red"])
+            | set(self.current_picks["blue"])
+            | set(self.current_picks["red"])
+        )
+
+    def available_champions(self) -> list[str]:
+        blocked = self.unavailable_champions()
+        return [c for c in CHAMPION_CATALOG if c not in blocked]
+
+    def apply_action(self, side: str, action_type: str, champion: str) -> dict[str, Any]:
+        """Apply one ban or pick step following strict Fearless Draft & turn-order rules."""
+        turn = self.current_turn
+        if turn is None:
+            raise DraftError("draft_complete", f"Game {self.current_game} draft already has all 20 actions.")
+        slot, expected_side, expected_action = turn
+        if side != expected_side:
+            raise DraftError("wrong_side", f"Step {slot} belongs to {expected_side}, got {side}.")
+        if action_type != expected_action:
+            raise DraftError("wrong_action", f"Step {slot} requires {expected_action}, got {action_type}.")
+        if champion not in CHAMPION_CATALOG:
+            raise DraftError("unknown_champion", f"Unknown champion: {champion}")
+        if champion in self.series_locked_picks:
+            raise DraftError(
+                "fearless_locked",
+                f"{champion} is permanently locked by Fearless Draft from an earlier game in this series.",
+            )
+        if champion in self.current_bans["blue"] or champion in self.current_bans["red"]:
+            raise DraftError("already_banned", f"{champion} is already banned in Game {self.current_game}.")
+        if champion in self.current_picks["blue"] or champion in self.current_picks["red"]:
+            raise DraftError("already_picked", f"{champion} is already picked in Game {self.current_game}.")
+
+        if action_type == "ban":
+            self.current_bans[side].append(champion)
+        else:
+            self.current_picks[side].append(champion)
+
+        entry = {
+            "game": self.current_game,
+            "slot": slot,
+            "side": side,
+            "action": action_type,
+            "champion": champion,
+        }
+        self.history.append(entry)
+        return entry
+
+    def undo_last_action(self) -> dict[str, Any]:
+        """Revert the most recent ban or pick in the active game."""
+        if not self.history:
+            raise DraftError("nothing_to_undo", f"Game {self.current_game} has no actions to undo.")
+        last = self.history.pop()
+        bucket = self.current_bans if last["action"] == "ban" else self.current_picks
+        side_list = bucket[last["side"]]
+        if side_list and side_list[-1] == last["champion"]:
+            side_list.pop()
+        elif last["champion"] in side_list:
+            side_list.remove(last["champion"])
+        return last
+
+    def swap_sides(self) -> dict[str, str]:
+        """Swap Blue and Red side assignments at the start of a game before any ban/pick."""
+        if self.step_index > 0:
+            raise DraftError(
+                "cannot_swap_mid_draft",
+                f"Cannot swap sides after {self.step_index} actions in Game {self.current_game}; undo or reset first.",
+            )
+        self.blue_team, self.red_team = self.red_team, self.blue_team
+        self.blue_team_id, self.red_team_id = self.red_team_id, self.blue_team_id
+        return {
+            "blue_team": self.blue_team,
+            "red_team": self.red_team,
+            "blue_team_id": self.blue_team_id,
+            "red_team_id": self.red_team_id,
+        }
+
+    def advance_game(self, winner_side: str | None = None) -> int:
+        """Finalize current game (locking its 10 picks series-wide; resetting bans) and start next game."""
+        if not self.is_game_draft_complete:
+            raise DraftError(
+                "draft_incomplete",
+                f"Cannot advance to Game {self.current_game + 1}: only {self.step_index}/20 steps completed.",
+            )
+        if winner_side not in (None, "blue", "red"):
+            raise DraftError("invalid_winner", f"winner_side must be 'blue', 'red', or null; got {winner_side!r}.")
+        if self.current_game >= self.max_games:
+            raise DraftError("series_finished", f"Bo{self.best_of} series already reached Game {self.max_games}.")
+
+        winner_team_id = None
+        if winner_side == "blue":
+            winner_team_id = self.blue_team_id
+        elif winner_side == "red":
+            winner_team_id = self.red_team_id
+
+        all_game_picks = self.current_picks["blue"] + self.current_picks["red"]
+        self.completed_games.append(
+            {
+                "game": self.current_game,
+                "blue_team": self.blue_team,
+                "red_team": self.red_team,
+                "blue_team_id": self.blue_team_id,
+                "red_team_id": self.red_team_id,
+                "winner_side": winner_side,
+                "winner_team_id": winner_team_id,
+                "blue_bans": list(self.current_bans["blue"]),
+                "red_bans": list(self.current_bans["red"]),
+                "blue_picks": list(self.current_picks["blue"]),
+                "red_picks": list(self.current_picks["red"]),
+            }
+        )
+        for champ in all_game_picks:
+            if champ not in self.series_locked_picks:
+                self.series_locked_picks.append(champ)
+
+        self.current_game += 1
+        self.current_bans = {"blue": [], "red": []}
+        self.current_picks = {"blue": [], "red": []}
+        self.history = []
+        return self.current_game
+
+    def to_dict(self) -> dict[str, Any]:
+        turn = self.current_turn
+        return {
+            "best_of": self.best_of,
+            "max_games": self.max_games,
+            "current_game": self.current_game,
+            "blue_team": self.blue_team,
+            "red_team": self.red_team,
+            "blue_team_id": self.blue_team_id,
+            "red_team_id": self.red_team_id,
+            "series_score": self.series_score,
+            "step_index": self.step_index,
+            "current_turn": (
+                {"slot": turn[0], "side": turn[1], "action": turn[2]} if turn else None
+            ),
+            "is_game_draft_complete": self.is_game_draft_complete,
+            "series_locked_picks": list(self.series_locked_picks),
+            "locked_count": len(self.series_locked_picks),
+            "current_bans": {k: list(v) for k, v in self.current_bans.items()},
+            "current_picks": {k: list(v) for k, v in self.current_picks.items()},
+            "completed_games": list(self.completed_games),
+            "history": list(self.history),
+            "available_count": len(self.available_champions()),
+        }
+
+
+ROLES_ORDER: tuple[str, ...] = ("top", "jungle", "mid", "bot", "support")
+
+
+def solve_role_coverage(picks: list[str]) -> dict[str, Any]:
+    """Assign picked champions to distinct LoL roles using exact backtracking."""
+    valid_picks = [c for c in picks if c in CHAMPION_CATALOG]
+    # Order champions with fewer role options first to prune quickly and keep primary-role affinity.
+    indexed = sorted(
+        enumerate(valid_picks),
+        key=lambda item: (len(CHAMPION_CATALOG[item[1]].roles), item[0]),
+    )
+    best_assigned: dict[str, str] = {}
+    best_score = (-1, -1)  # (assigned_count, primary_role_hits)
+
+    def backtrack(pos: int, used_roles: set[str], current: dict[str, str], primary_hits: int) -> None:
+        nonlocal best_assigned, best_score
+        remaining_champs = len(indexed) - pos
+        if len(current) + remaining_champs < best_score[0]:
+            return
+        if pos == len(indexed):
+            score = (len(current), primary_hits)
+            if score > best_score:
+                best_score = score
+                best_assigned = dict(current)
+            return
+        _, champ = indexed[pos]
+        roles = CHAMPION_CATALOG[champ].roles
+        placed = False
+        for r_idx, role in enumerate(roles):
+            if role not in used_roles:
+                used_roles.add(role)
+                current[role] = champ
+                backtrack(pos + 1, used_roles, current, primary_hits + (1 if r_idx == 0 else 0))
+                del current[role]
+                used_roles.remove(role)
+                placed = True
+        if not placed or len(roles) > 1:
+            backtrack(pos + 1, used_roles, current, primary_hits)
+
+    backtrack(0, set(), {}, 0)
+    assigned_champs = set(best_assigned.values())
+    unassigned = [c for c in valid_picks if c not in assigned_champs]
+    open_roles = [r for r in ROLES_ORDER if r not in best_assigned]
+    return {
+        "assigned": {r: best_assigned[r] for r in ROLES_ORDER if r in best_assigned},
+        "open_roles": open_roles,
+        "unassigned": unassigned,
+    }
+
+
+def analyze_comp_profile(picks: list[str]) -> dict[str, Any]:
+    """Summarize damage split, role coverage, frontline/engage/scaling tags, and comp gaps."""
+    ap = 0
+    ad = 0
+    mixed = 0
+    tags: dict[str, int] = {}
+    for champ in picks:
+        meta = CHAMPION_CATALOG.get(champ)
+        if meta is None:
+            continue
+        if meta.damage_type == "AP":
+            ap += 1
+        elif meta.damage_type == "AD":
+            ad += 1
+        else:
+            mixed += 1
+        for tag in meta.tags:
+            tags[tag] = tags.get(tag, 0) + 1
+
+    coverage = solve_role_coverage(picks)
+    warnings: list[str] = []
+    if coverage["unassigned"]:
+        warnings.append(f"Role clash for {', '.join(coverage['unassigned'])}")
+    if len(picks) >= 3 and tags.get("frontline", 0) == 0:
+        warnings.append("No primary frontline locked yet")
+    if len(picks) >= 3 and tags.get("engage", 0) == 0:
+        warnings.append("Low hard-engage initiation")
+    if ap >= 3 and ad == 0 and mixed == 0:
+        warnings.append(f"Heavy AP skew ({ap} AP, 0 AD)")
+    elif ad >= 3 and ap == 0 and mixed == 0:
+        warnings.append(f"Heavy AD skew ({ad} AD, 0 AP)")
+
+    return {
+        "count": len(picks),
+        "damage": {"AP": ap, "AD": ad, "Mixed": mixed},
+        "frontline": tags.get("frontline", 0),
+        "engage": tags.get("engage", 0),
+        "disengage": tags.get("disengage", 0),
+        "scaling": tags.get("scaling", 0),
+        "poke": tags.get("poke", 0),
+        "locked_roles": list(coverage["assigned"].keys()),
+        "role_assignments": coverage["assigned"],
+        "open_roles": coverage["open_roles"],
+        "warnings": warnings,
+    }
+
+
+def build_role_depth_summary(
+    opponent_pool: dict[str, list[dict[str, Any]]],
+    unavailable: set[str],
+) -> list[dict[str, Any]]:
+    """Summarize opponent remaining vs locked comfort picks across all five roles."""
+    summary: list[dict[str, Any]] = []
+    for role in ROLES_ORDER:
+        entries = opponent_pool.get(role, [])
+        remaining = [e for e in entries if e["champion"] not in unavailable]
+        locked = [e for e in entries if e["champion"] in unavailable]
+        status = "healthy"
+        if entries and len(remaining) <= 1:
+            status = "critical"
+        elif entries and len(remaining) <= 2:
+            status = "warning"
+        summary.append(
+            {
+                "role": role,
+                "total_comfort": len(entries),
+                "remaining_count": len(remaining),
+                "locked_count": len(locked),
+                "remaining_champions": remaining,
+                "status": status,
+            }
+        )
+    return summary
+
+
+def evaluate_draft_matchup(blue_picks: list[str], red_picks: list[str]) -> dict[str, Any]:
+    """Compute deterministic Blue vs Red draft edge telemetry from live picks."""
+    def _side_score(ally: list[str], enemy: list[str]) -> tuple[float, dict[str, float]]:
+        if not ally:
+            return 0.0, {"base": 0.0, "synergy": 0.0, "counter": 0.0, "structure": 0.0}
+        base = sum(CHAMPION_CATALOG[c].base_power for c in ally if c in CHAMPION_CATALOG) / len(ally)
+        synergy_hits = 0
+        for i, c1 in enumerate(ally):
+            m1 = CHAMPION_CATALOG.get(c1)
+            if not m1:
+                continue
+            for c2 in ally[i + 1 :]:
+                m2 = CHAMPION_CATALOG.get(c2)
+                if m2 and (c2 in m1.synergies or c1 in m2.synergies):
+                    synergy_hits += 1
+        counter_hits = 0
+        for c1 in ally:
+            m1 = CHAMPION_CATALOG.get(c1)
+            if not m1:
+                continue
+            for e in enemy:
+                if e in m1.counters:
+                    counter_hits += 1
+        prof = analyze_comp_profile(ally)
+        structure = 0.0
+        if len(ally) >= 2:
+            if prof["frontline"] > 0:
+                structure += 0.35
+            if prof["engage"] > 0:
+                structure += 0.30
+            dmg = prof["damage"]
+            if (dmg["AP"] > 0 and (dmg["AD"] > 0 or dmg["Mixed"] > 0)):
+                structure += 0.30
+        if any("Role clash" in w for w in prof["warnings"]):
+            structure -= 0.90
+        total = base + synergy_hits * 0.45 + counter_hits * 0.55 + structure
+        return total, {
+            "base": round(base, 2),
+            "synergy": round(synergy_hits * 0.45, 2),
+            "counter": round(counter_hits * 0.55, 2),
+            "structure": round(structure, 2),
+        }
+
+    b_score, b_parts = _side_score(blue_picks, red_picks)
+    r_score, r_parts = _side_score(red_picks, blue_picks)
+    diff = b_score - r_score
+    blue_prob = round(100.0 / (1.0 + math.exp(-0.65 * diff)), 1)
+    red_prob = round(100.0 - blue_prob, 1)
+    if abs(blue_prob - 50.0) < 2.0:
+        edge_label = "Even draft state"
+    elif blue_prob > 50.0:
+        edge_label = f"Blue favored (+{round(blue_prob - 50.0, 1)}% edge)"
+    else:
+        edge_label = f"Red favored (+{round(red_prob - 50.0, 1)}% edge)"
+    return {
+        "blue_win_prob": blue_prob,
+        "red_win_prob": red_prob,
+        "edge_label": edge_label,
+        "blue_factors": b_parts,
+        "red_factors": r_parts,
+    }
+
+
+def analyze_pool_pinches(
+    opponent_pool: dict[str, list[dict[str, Any]]],
+    unavailable: set[str],
+) -> list[dict[str, Any]]:
+    """Detect roles where an opponent has <= 2 un-locked comfort picks remaining."""
+    alerts: list[dict[str, Any]] = []
+    for role in ROLES_ORDER:
+        entries = opponent_pool.get(role, [])
+        remaining = [e for e in entries if e["champion"] not in unavailable]
+        if entries and len(remaining) <= 2:
+            alerts.append(
+                {
+                    "role": role,
+                    "remaining_comfort": [e["champion"] for e in remaining],
+                    "locked_comfort": [e["champion"] for e in entries if e["champion"] in unavailable],
+                    "severity": "critical" if len(remaining) <= 1 else "warning",
+                }
+            )
+    return alerts
+
+
+def recommend_next_actions(
+    state: FearlessSeriesState,
+    opponent_pool: dict[str, list[dict[str, Any]]] | None = None,
+    top_k: int = 6,
+    ally_pool: dict[str, list[dict[str, Any]]] | None = None,
+) -> list[dict[str, Any]]:
+    """Rank top-K candidate champions for the active ban or pick turn."""
+    turn = state.current_turn
+    if turn is None:
+        return []
+    _, side, action_type = turn
+    opp_side = "red" if side == "blue" else "blue"
+    ally_picks = state.current_picks[side]
+    opp_picks = state.current_picks[opp_side]
+    unavailable = state.unavailable_champions()
+    opp_pool = opponent_pool or {}
+    own_pool = ally_pool or {}
+
+    # Flatten opponent historical pick weights (incorporating per-champion win rate).
+    opp_comfort: dict[str, float] = {}
+    role_remaining_count: dict[str, int] = {}
+    for role, entries in opp_pool.items():
+        avail_in_role = [e for e in entries if e["champion"] not in unavailable]
+        role_remaining_count[role] = len(avail_in_role)
+        for e in entries:
+            c = e["champion"]
+            picks_n = int(e.get("picks", 1))
+            wr = float(e.get("win_rate", 0.5))
+            weighted = picks_n * (0.85 + 0.35 * wr)
+            opp_comfort[c] = max(opp_comfort.get(c, 0.0), weighted)
+
+    # Flatten acting side's comfort familiarity for pick recommendations.
+    ally_comfort: dict[str, float] = {}
+    for entries in own_pool.values():
+        for e in entries:
+            c = e["champion"]
+            picks_n = int(e.get("picks", 1))
+            wr = float(e.get("win_rate", 0.5))
+            ally_comfort[c] = max(ally_comfort.get(c, 0.0), min(0.9, 0.35 * picks_n * (0.8 + 0.4 * wr)))
+
+    # Inspect ally composition gaps (frontline / AP / AD) and exact open roles.
+    ally_ap = sum(1 for c in ally_picks if CHAMPION_CATALOG[c].damage_type == "AP")
+    ally_ad = sum(1 for c in ally_picks if CHAMPION_CATALOG[c].damage_type == "AD")
+    ally_frontline = sum(1 for c in ally_picks if "frontline" in CHAMPION_CATALOG[c].tags)
+    ally_open_roles = set(solve_role_coverage(ally_picks)["open_roles"])
+
+    recommendations: list[dict[str, Any]] = []
+    for champ_name in state.available_champions():
+        meta = CHAMPION_CATALOG[champ_name]
+        flex_bonus = 0.75 * math.log2(len(meta.roles)) if len(meta.roles) > 1 else 0.0
+        comfort_hits = opp_comfort.get(champ_name, 0.0)
+
+        # Pool-squeeze score: high if taking/banning this champion pinches a shallow opponent role.
+        squeeze = 0.0
+        squeeze_targets: list[str] = []
+        if comfort_hits > 0:
+            squeeze += min(2.6, 0.9 * comfort_hits)
+            for role in meta.roles:
+                rem = role_remaining_count.get(role, 99)
+                if rem <= 2:
+                    squeeze += 1.6  # Pinch multiplier!
+                    squeeze_targets.append(f"{role}({rem} left)")
+                elif role in opp_pool and any(e["champion"] == champ_name for e in opp_pool[role]):
+                    squeeze_targets.append(f"{role}({rem} left)")
+
+        synergy = sum(0.65 for ally in ally_picks if ally in meta.synergies or champ_name in CHAMPION_CATALOG[ally].synergies)
+        counter = sum(0.75 for opp in opp_picks if opp in meta.counters)
+
+        comp_fit = 0.0
+        role_fit = 0.0
+        if action_type == "pick":
+            if ally_frontline == 0 and "frontline" in meta.tags:
+                comp_fit += 0.65
+            if ally_ap >= 2 and meta.damage_type == "AD":
+                comp_fit += 0.55
+            elif ally_ad >= 2 and meta.damage_type == "AP":
+                comp_fit += 0.55
+            if ally_open_roles:
+                if any(r in ally_open_roles for r in meta.roles):
+                    role_fit += 0.70
+                else:
+                    role_fit -= 1.25
+
+        if action_type == "ban":
+            # Bans prioritize opponent comfort + meta power + counter threat to our existing picks.
+            threat_to_us = sum(0.8 for ally in ally_picks if ally in meta.counters)
+            score = meta.base_power * 0.65 + squeeze * 1.35 + flex_bonus * 0.6 + threat_to_us
+            reason = (
+                f"Pool squeeze +{squeeze:.2f} (comfort={comfort_hits:.1f}), flex={len(meta.roles)} roles"
+                if squeeze > 0
+                else f"High priority meta denial ({meta.base_power:.1f})"
+            )
+        else:
+            # Picks balance base power, flex ambiguity (strong early), synergy/counters, role fit, ally comfort, and squeeze denial.
+            early_flex = flex_bonus * (1.2 if len(ally_picks) < 3 else 0.45)
+            comfort_bonus = ally_comfort.get(champ_name, 0.0)
+            score = meta.base_power + early_flex + squeeze * 0.85 + synergy + counter + comp_fit + role_fit + comfort_bonus
+            reason = (
+                f"Flex({','.join(meta.roles)}) + squeeze {squeeze:.2f} + syn/cnt {synergy + counter:.2f} + role {role_fit:+.2f}"
+            )
+
+        recommendations.append(
+            {
+                "champion": champ_name,
+                "roles": list(meta.roles),
+                "damage_type": meta.damage_type,
+                "score": round(score, 3),
+                "squeeze_targets": squeeze_targets,
+                "breakdown": {
+                    "base_power": round(meta.base_power, 2),
+                    "flex_bonus": round(flex_bonus, 2),
+                    "pool_squeeze": round(squeeze, 2),
+                    "synergy": round(synergy, 2),
+                    "counter": round(counter, 2),
+                    "comp_fit": round(comp_fit, 2),
+                    "role_fit": round(role_fit, 2),
+                    "ally_comfort": round(ally_comfort.get(champ_name, 0.0) if action_type == "pick" else 0.0, 2),
+                },
+                "reason": reason,
+            }
+        )
+
+    recommendations.sort(key=lambda r: (-r["score"], r["champion"]))
+    return recommendations[:top_k]
+
+
+def export_scouting_brief(
+    state: FearlessSeriesState,
+    opp_name: str,
+    macro: dict[str, Any],
+    pinches: list[dict[str, Any]],
+    recommendations: list[dict[str, Any]],
+) -> str:
+    """Render a coach-ready Markdown scouting and Fearless Draft game-prep brief."""
+    turn = state.current_turn
+    turn_label = f"{turn[0]} ({turn[1].upper()} {turn[2].upper()})" if turn else "Draft Complete (20/20)"
+    blue_comp = analyze_comp_profile(state.current_picks["blue"])
+    red_comp = analyze_comp_profile(state.current_picks["red"])
+    matchup = evaluate_draft_matchup(state.current_picks["blue"], state.current_picks["red"])
+    prox = macro.get("early_jungle_proximity") or {}
+    target_bans = macro.get("top_target_bans_against") or []
+
+    score_obj = state.series_score
+    lines = [
+        f"# FearlessCoach Game-Prep Brief — Bo{state.best_of}: {state.blue_team} vs {opp_name}",
+        "",
+        f"- **Active Map:** Game {state.current_game} of {state.max_games} | **Series Score:** {state.blue_team} {score_obj['blue']} - {score_obj['red']} {state.red_team} | **Current Turn:** {turn_label}",
+        f"- **Draft Edge Telemetry:** {matchup['edge_label']} (Blue {matchup['blue_win_prob']}% / Red {matchup['red_win_prob']}%)",
+        f"- **Fearless Locked Champions ({len(state.series_locked_picks)}):** "
+        + (", ".join(state.series_locked_picks) if state.series_locked_picks else "None"),
+        "",
+        "## Active Draft State & Composition Balance",
+        f"- **Blue Bans:** {', '.join(state.current_bans['blue']) or 'None'}",
+        f"- **Blue Picks:** {', '.join(state.current_picks['blue']) or 'None'} "
+        f"(AD {blue_comp['damage']['AD']} / AP {blue_comp['damage']['AP']} / Mixed {blue_comp['damage']['Mixed']}, "
+        f"Frontline {blue_comp['frontline']}, Engage {blue_comp['engage']}, Open Roles: {', '.join(blue_comp['open_roles']) or 'Full'})",
+        f"- **Red Bans:** {', '.join(state.current_bans['red']) or 'None'}",
+        f"- **Red Picks:** {', '.join(state.current_picks['red']) or 'None'} "
+        f"(AD {red_comp['damage']['AD']} / AP {red_comp['damage']['AP']} / Mixed {red_comp['damage']['Mixed']}, "
+        f"Frontline {red_comp['frontline']}, Engage {red_comp['engage']}, Open Roles: {', '.join(red_comp['open_roles']) or 'Full'})",
+    ]
+    if blue_comp["warnings"]:
+        lines.append(f"- **Blue Comp Warnings:** {'; '.join(blue_comp['warnings'])}")
+    if red_comp["warnings"]:
+        lines.append(f"- **Red Comp Warnings:** {'; '.join(red_comp['warnings'])}")
+
+    lines.extend(
+        [
+            "",
+            f"## Opponent Macro Scouting ({opp_name})",
+            f"- **Games Analyzed:** {macro.get('games_analyzed', 0)} | **Win Rate:** {round(float(macro.get('win_rate', 0)) * 100)}%",
+            f"- **Objective Rates:** 1st Dragon {round(float(macro.get('first_dragon_rate', 0)) * 100)}% | "
+            f"1st Voidgrub {round(float(macro.get('first_voidgrub_rate', 0)) * 100)}% | "
+            f"1st Tower {round(float(macro.get('first_tower_rate', 0)) * 100)}%",
+            f"- **Early Jungle Proximity (<=14:00):** Top {prox.get('top_pct', 0)}% | "
+            f"Mid {prox.get('mid_pct', 0)}% | Bot {prox.get('bot_pct', 0)}%",
+        ]
+    )
+    if target_bans:
+        ban_str = ", ".join(f"{b['champion']} ({b['bans']}x)" for b in target_bans[:5])
+        lines.append(f"- **Most Target-Banned Against Opponent:** {ban_str}")
+    lines.extend(["", "## Pool Pinch Alerts"])
+    if pinches:
+        for p in pinches:
+            rem = ", ".join(p["remaining_comfort"]) or "none"
+            lines.append(f"- **[{p['severity'].upper()}] {p['role'].upper()}:** {len(p['remaining_comfort'])} comfort left ({rem})")
+    else:
+        lines.append("- No role pinches (<=2 comfort picks remaining) triggered yet.")
+
+    lines.extend(["", "## Top Recommended Actions"])
+    if recommendations:
+        for idx, rec in enumerate(recommendations, start=1):
+            sq = f" | Pinches: {', '.join(rec['squeeze_targets'])}" if rec.get("squeeze_targets") else ""
+            lines.append(
+                f"{idx}. **{rec['champion']}** ({'/'.join(rec['roles'])}, {rec['damage_type']}) — "
+                f"Score `{rec['score']:.2f}` — {rec['reason']}{sq}"
+            )
+    else:
+        lines.append("- Draft complete; advance to the next game to lock picks series-wide.")
+
+    if state.completed_games:
+        lines.extend(["", "## Completed Games in Series"])
+        for g in state.completed_games:
+            winner_tag = f" (Winner: {g['winner_side'].upper()})" if g.get("winner_side") else ""
+            lines.append(
+                f"- **Game {g['game']}{winner_tag}:** Blue `{', '.join(g['blue_picks'])}` vs Red `{', '.join(g['red_picks'])}`"
+            )
+
+    return "\n".join(lines) + "\n"
