@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import json
 import threading
 import urllib.error
@@ -582,16 +583,22 @@ def test_auto_game_next_game_forecast_and_security_headers() -> None:
             urllib.request.urlopen(auto_req, timeout=5)
         assert done_err.value.code == 400
 
-        # Chunked Transfer-Encoding is rejected cleanly with HTTP 400.
-        chunk_req = urllib.request.Request(
-            f"{base}/api/draft/undo",
-            data=b"{}",
-            headers={"Content-Type": "application/json", "Transfer-Encoding": "chunked"},
-            method="POST",
-        )
-        with pytest.raises(urllib.error.HTTPError) as chunk_err:
-            urllib.request.urlopen(chunk_req, timeout=5)
-        assert chunk_err.value.code == 400
+        # Chunked Transfer-Encoding is rejected cleanly with HTTP 400 (race-free via raw HTTPConnection).
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.putrequest("POST", "/api/draft/undo")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.endheaders()
+            try:
+                conn.send(b"2\r\n{}\r\n0\r\n\r\n")
+            except BrokenPipeError:
+                pass
+            chunk_resp = conn.getresponse()
+            chunk_resp.read()
+            assert chunk_resp.status == 400
+        finally:
+            conn.close()
     finally:
         server.shutdown()
         server.server_close()
