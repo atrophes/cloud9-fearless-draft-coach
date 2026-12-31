@@ -15,7 +15,9 @@ from src.fearless_engine import (
     DraftError,
     FearlessSeriesState,
     analyze_comp_profile,
+    analyze_contested_comfort,
     analyze_pool_pinches,
+    build_head_to_head_prep,
     build_role_depth_summary,
     evaluate_draft_matchup,
     export_scouting_brief,
@@ -173,7 +175,7 @@ INDEX_HTML = """<!doctype html>
 <body>
 <header>
   <div>
-    <h1>FearlessCoach <span id="formatBadge" class="badge live">Bo5 Fearless Ready</span> <span id="scoreBadge" class="badge">Score 0 - 0</span> <span class="badge">GRID SQLite v0.8.0</span></h1>
+    <h1>FearlessCoach <span id="formatBadge" class="badge live">Bo5 Fearless Ready</span> <span id="scoreBadge" class="badge">Score 0 - 0</span> <span class="badge">GRID SQLite v0.9.0</span></h1>
   </div>
   <div class="controls" style="margin:0;">
     <label for="oppSelect" style="font-size:0.82rem;color:var(--muted);">Scout:</label>
@@ -196,6 +198,7 @@ INDEX_HTML = """<!doctype html>
     <button id="btnSeedMap3">Seed Map 3 Locks</button>
     <button id="btnSimSeries">Simulate Bo5</button>
     <button id="btnBrief">Export Brief</button>
+    <button id="btnCopyBrief">Copy Brief</button>
     <button id="btnDownloadBrief">Download .md</button>
     <button id="btnDownloadSeries">Download .json</button>
     <button id="btnReset">Reset Series</button>
@@ -288,6 +291,8 @@ INDEX_HTML = """<!doctype html>
     </div>
     <div id="roleDepthGrid" class="depth-grid"></div>
     <div id="targetBansStrip" class="target-bans"></div>
+    <div id="contestedStrip" class="target-bans"></div>
+    <div id="h2hStrip" class="target-bans"></div>
     <div id="pinchAlerts"></div>
     <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:10px;">
       <svg id="riftMap" viewBox="0 0 150 150" aria-label="Summoner's Rift Early Jungle Proximity">
@@ -479,15 +484,29 @@ async function refreshAll() {
   document.getElementById("btnAdvance").disabled = !d.is_game_draft_complete || d.current_game >= d.max_games;
 
   const tbody = document.getElementById("recsBody");
-  tbody.innerHTML = (st.recommendations || []).map(r => `
+  tbody.innerHTML = (st.recommendations || []).map(r => {
+    const roleTag = r.assigned_role ? ` <span class="badge" style="padding:1px 6px;font-size:0.7rem;">${escHtml(r.assigned_role.toUpperCase())}</span>` : "";
+    const dw = typeof r.delta_win_prob === "number" && r.delta_win_prob !== 0
+      ? ` <span style="color:${r.delta_win_prob > 0 ? "var(--green)" : "#f87171"};font-size:0.74rem;">(${r.delta_win_prob > 0 ? "+" : ""}${r.delta_win_prob.toFixed(1)}%)</span>`
+      : "";
+    return `
     <tr>
-      <td><strong>${escHtml(r.champion)}</strong></td>
+      <td><strong>${escHtml(r.champion)}</strong>${roleTag}</td>
       <td>${escHtml(r.roles.join("/"))} (${escHtml(r.damage_type)})</td>
-      <td>${r.score.toFixed(2)}</td>
+      <td>${r.score.toFixed(2)}${dw}</td>
       <td style="color:var(--muted);font-size:0.78rem;">${escHtml(r.reason)}</td>
       <td><button data-champ="${escHtml(r.champion)}">${turn ? escHtml(turn.action) : "done"}</button></td>
     </tr>
-  `).join("");
+  `;
+  }).join("");
+
+  const contested = st.contested_comfort || [];
+  const contestedEl = document.getElementById("contestedStrip");
+  if (contestedEl) {
+    contestedEl.innerHTML = contested.length
+      ? `<strong>Contested Comfort (Both Pools):</strong> ${contested.slice(0, 4).map(c => `${escHtml(c.champion)} (${c.blue_picks}/${c.red_picks}p)`).join(" &middot; ")}`
+      : "";
+  }
 
   latestAvailable = st.available_champions || [];
   latestChampionRoles = st.champion_roles || {};
@@ -512,6 +531,18 @@ async function refreshAll() {
   document.getElementById("targetBansStrip").innerHTML = tb.length
     ? `<strong>Target-Banned Against Opp:</strong> ${tb.slice(0, 5).map(b => `${escHtml(b.champion)} (${b.bans}x)`).join(" &middot; ")}`
     : "";
+
+  const h2hEl = document.getElementById("h2hStrip");
+  if (h2hEl) {
+    try {
+      const h2h = await api(`/api/matchup-prep?red=${encodeURIComponent(currentOpp)}`);
+      h2hEl.innerHTML = (h2h.insights || []).length
+        ? `<strong>Series Scouting Edge:</strong> ${h2h.insights.slice(0, 3).map(x => escHtml(x)).join(" ")}`
+        : "";
+    } catch (_) {
+      h2hEl.innerHTML = "";
+    }
+  }
 
   const alertsEl = document.getElementById("pinchAlerts");
   alertsEl.innerHTML = (scout.pinch_alerts || []).length
@@ -625,6 +656,22 @@ async function init() {
     const res = await api(`/api/export/brief?opp=${encodeURIComponent(currentOpp)}`);
     document.getElementById("briefWrap").style.display = "block";
     document.getElementById("briefBox").textContent = res.markdown || "";
+  });
+  document.getElementById("btnCopyBrief").addEventListener("click", async () => {
+    const stEl = document.getElementById("ingestStatus");
+    const res = await api(`/api/export/brief?opp=${encodeURIComponent(currentOpp)}`);
+    document.getElementById("briefWrap").style.display = "block";
+    document.getElementById("briefBox").textContent = res.markdown || "";
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(res.markdown || "");
+        stEl.className = "status-msg";
+        stEl.textContent = "Copied Markdown game-prep brief to clipboard.";
+        return;
+      }
+    } catch (_) {}
+    stEl.className = "status-msg";
+    stEl.textContent = "Rendered Markdown game-prep brief below (copy manually if clipboard blocked).";
   });
   document.getElementById("btnDownloadBrief").addEventListener("click", () => {
     window.location.href = `/api/export/brief?opp=${encodeURIComponent(currentOpp)}&format=md`;
@@ -765,24 +812,28 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
             for k, v in SECURITY_HEADERS:
                 self.send_header(k, v)
 
-        def _send_json(self, status: int, payload: dict[str, object]) -> None:
+        def _send_json(self, status: int, payload: dict[str, object], head_only: bool = False) -> None:
             raw = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self._send_security_headers()
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
-            self.wfile.write(raw)
+            if not head_only:
+                self.wfile.write(raw)
 
         def _read_json(self) -> dict[str, object]:
             if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+                self.close_connection = True
                 raise ValueError("Chunked Transfer-Encoding is not supported.")
             raw_len = self.headers.get("Content-Length") or "0"
             try:
                 length = int(raw_len)
             except ValueError as exc:
+                self.close_connection = True
                 raise ValueError("Content-Length must be a valid integer.") from exc
             if length < 0:
+                self.close_connection = True
                 raise ValueError("Content-Length must be non-negative.")
             if length > MAX_BODY_BYTES:
                 self.close_connection = True
@@ -801,7 +852,13 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                 raise ValueError("JSON request body must be an object.")
             return parsed
 
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._handle_read(head_only=True)
+
         def do_GET(self) -> None:  # noqa: N802
+            self._handle_read(head_only=False)
+
+        def _handle_read(self, head_only: bool = False) -> None:
             with app._lock:
                 app.http_requests += 1
                 http_requests = app.http_requests
@@ -818,9 +875,10 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                     {
                         "ok": True,
                         "service": "fearless-coach",
-                        "version": "0.8.0",
+                        "version": "0.9.0",
                         "catalog_size": len(CHAMPION_CATALOG),
                     },
+                    head_only=head_only,
                 )
                 return
             if parsed.path == "/metrics":
@@ -863,7 +921,8 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                 self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
                 self.send_header("Content-Length", str(len(metrics_body)))
                 self.end_headers()
-                self.wfile.write(metrics_body)
+                if not head_only:
+                    self.wfile.write(metrics_body)
                 return
             if parsed.path == "/":
                 body = INDEX_HTML.encode("utf-8")
@@ -872,13 +931,14 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                if not head_only:
+                    self.wfile.write(body)
                 return
             if parsed.path == "/api/teams":
-                self._send_json(HTTPStatus.OK, {"teams": app.store.list_teams()})
+                self._send_json(HTTPStatus.OK, {"teams": app.store.list_teams()}, head_only=head_only)
                 return
             if parsed.path == "/api/series":
-                self._send_json(HTTPStatus.OK, {"series": app.store.list_series()})
+                self._send_json(HTTPStatus.OK, {"series": app.store.list_series()}, head_only=head_only)
                 return
             if parsed.path == "/api/state":
                 opp = qs.get("opp", ["apex-horizon"])[0]
@@ -891,6 +951,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                     recs = recommend_next_actions(app.series, opponent_pool=opp_pool, top_k=6, ally_pool=ally_pool)
                     avail = app.series.available_champions()
                     next_pinches = preview_fearless_impact(app.series, scout_pool)
+                    contested = analyze_contested_comfort(ally_pool, opp_pool, app.series.unavailable_champions(), top_k=6)
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -902,11 +963,13 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                         },
                         "matchup": evaluate_draft_matchup(blue_picks, red_picks),
                         "next_game_pinches": next_pinches,
+                        "contested_comfort": contested,
                         "recommendations": recs,
                         "available_champions": avail,
                         "champion_roles": {c: list(m.roles) for c, m in CHAMPION_CATALOG.items()},
                         "catalog_size": len(CHAMPION_CATALOG),
                     },
+                    head_only=head_only,
                 )
                 return
             if parsed.path == "/api/scout":
@@ -920,7 +983,28 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                 self._send_json(
                     HTTPStatus.OK,
                     {"macro": macro, "pool": pool, "pinch_alerts": pinches, "role_depth": role_depth},
+                    head_only=head_only,
                 )
+                return
+            if parsed.path == "/api/matchup-prep":
+                with app._lock:
+                    blue_id = qs.get("blue", [app.series.blue_team_id])[0]
+                    red_id = qs.get("red", qs.get("opp", [app.series.red_team_id]))[0]
+                    unavailable = app.series.unavailable_champions()
+                blue_pool = app.store.get_team_champion_pool(blue_id)
+                red_pool = app.store.get_team_champion_pool(red_id)
+                blue_macro = app.store.get_team_macro_profile(blue_id)
+                red_macro = app.store.get_team_macro_profile(red_id)
+                prep = build_head_to_head_prep(
+                    app.team_display_name(blue_id),
+                    app.team_display_name(red_id),
+                    blue_macro,
+                    red_macro,
+                    blue_pool,
+                    red_pool,
+                    unavailable,
+                )
+                self._send_json(HTTPStatus.OK, prep, head_only=head_only)
                 return
             if parsed.path == "/api/export/series":
                 with app._lock:
@@ -928,7 +1012,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                     blue_picks = list(app.series.current_picks["blue"])
                     red_picks = list(app.series.current_picks["red"])
                 payload = {
-                    "version": "0.8.0",
+                    "version": "0.9.0",
                     "draft": draft_dict,
                     "comp_profiles": {
                         "blue": analyze_comp_profile(blue_picks),
@@ -945,9 +1029,10 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                     self.send_header("Content-Disposition", 'attachment; filename="fearlesscoach-series.json"')
                     self.send_header("Content-Length", str(len(raw)))
                     self.end_headers()
-                    self.wfile.write(raw)
+                    if not head_only:
+                        self.wfile.write(raw)
                     return
-                self._send_json(HTTPStatus.OK, payload)
+                self._send_json(HTTPStatus.OK, payload, head_only=head_only)
                 return
             if parsed.path == "/api/export/brief":
                 opp = qs.get("opp", ["apex-horizon"])[0]
@@ -955,10 +1040,12 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                 macro = app.store.get_team_macro_profile(opp)
                 opp_name = app.team_display_name(opp)
                 with app._lock:
-                    pinches = analyze_pool_pinches(pool, app.series.unavailable_champions())
+                    unavailable = app.series.unavailable_champions()
+                    pinches = analyze_pool_pinches(pool, unavailable)
                     opp_pool, ally_pool = app.pools_for_active_turn(opp)
                     recs = recommend_next_actions(app.series, opponent_pool=opp_pool, top_k=5, ally_pool=ally_pool)
-                    md = export_scouting_brief(app.series, opp_name, macro, pinches, recs)
+                    contested = analyze_contested_comfort(ally_pool, opp_pool, unavailable, top_k=5)
+                    md = export_scouting_brief(app.series, opp_name, macro, pinches, recs, contested_comfort=contested)
                     draft_dict = app.series.to_dict()
                 if qs.get("format", ["json"])[0] == "md":
                     raw = md.encode("utf-8")
@@ -968,11 +1055,12 @@ def create_server(host: str = "127.0.0.1", port: int = 8789) -> tuple[ThreadingH
                     self.send_header("Content-Disposition", 'attachment; filename="fearlesscoach-brief.md"')
                     self.send_header("Content-Length", str(len(raw)))
                     self.end_headers()
-                    self.wfile.write(raw)
+                    if not head_only:
+                        self.wfile.write(raw)
                     return
-                self._send_json(HTTPStatus.OK, {"markdown": md, "draft": draft_dict})
+                self._send_json(HTTPStatus.OK, {"markdown": md, "draft": draft_dict}, head_only=head_only)
                 return
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"}, head_only=head_only)
 
         def do_POST(self) -> None:  # noqa: N802
             with app._lock:

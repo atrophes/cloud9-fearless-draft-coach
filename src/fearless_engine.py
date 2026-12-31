@@ -426,11 +426,12 @@ class FearlessSeriesState:
             completed_games=completed_games,
         )
 
-        for act in snapshot.get("active_actions") or []:
-            champ = str(act.get("champion") or "")
-            if champ not in CHAMPION_CATALOG:
-                continue
-            state.apply_action(str(act.get("side") or ""), str(act.get("action") or ""), champ)
+        if not snapshot.get("is_series_complete"):
+            for act in snapshot.get("active_actions") or []:
+                champ = str(act.get("champion") or "")
+                if champ not in CHAMPION_CATALOG:
+                    continue
+                state.apply_action(str(act.get("side") or ""), str(act.get("action") or ""), champ)
 
         return state
 
@@ -672,6 +673,116 @@ def preview_fearless_impact(
     return forecast
 
 
+def analyze_contested_comfort(
+    blue_pool: dict[str, list[dict[str, Any]]],
+    red_pool: dict[str, list[dict[str, Any]]],
+    unavailable: set[str],
+    top_k: int = 8,
+) -> list[dict[str, Any]]:
+    """Identify available champions with proven comfort priority for BOTH teams."""
+    def _aggregate(pool: dict[str, list[dict[str, Any]]]) -> dict[str, tuple[int, int]]:
+        agg: dict[str, tuple[int, int]] = {}
+        for entries in pool.values():
+            for e in entries:
+                c = e["champion"]
+                if c not in CHAMPION_CATALOG:
+                    continue
+                picks_n = int(e.get("picks", 0))
+                wins_n = int(e.get("wins", 0))
+                prev_p, prev_w = agg.get(c, (0, 0))
+                agg[c] = (prev_p + picks_n, prev_w + wins_n)
+        return agg
+
+    b_agg = _aggregate(blue_pool)
+    r_agg = _aggregate(red_pool)
+    shared: list[dict[str, Any]] = []
+    for champ in sorted(set(b_agg) & set(r_agg)):
+        if champ in unavailable:
+            continue
+        bp, bw = b_agg[champ]
+        rp, rw = r_agg[champ]
+        if bp <= 0 or rp <= 0:
+            continue
+        b_wr = round(bw / bp, 4)
+        r_wr = round(rw / rp, 4)
+        score = round(bp * (0.85 + 0.35 * b_wr) + rp * (0.85 + 0.35 * r_wr), 2)
+        meta = CHAMPION_CATALOG[champ]
+        shared.append(
+            {
+                "champion": champ,
+                "roles": list(meta.roles),
+                "damage_type": meta.damage_type,
+                "blue_picks": bp,
+                "blue_win_rate": b_wr,
+                "red_picks": rp,
+                "red_win_rate": r_wr,
+                "contested_score": score,
+            }
+        )
+    shared.sort(key=lambda item: (-float(item["contested_score"]), str(item["champion"])))
+    return shared[:top_k]
+
+
+def build_head_to_head_prep(
+    blue_team: str,
+    red_team: str,
+    blue_macro: dict[str, Any],
+    red_macro: dict[str, Any],
+    blue_pool: dict[str, list[dict[str, Any]]],
+    red_pool: dict[str, list[dict[str, Any]]],
+    unavailable: set[str],
+) -> dict[str, Any]:
+    """Compare Blue vs Red macro tendencies and contested Fearless champion pools."""
+    contested = analyze_contested_comfort(blue_pool, red_pool, unavailable, top_k=6)
+    b_prox = blue_macro.get("early_jungle_proximity") or {}
+    r_prox = red_macro.get("early_jungle_proximity") or {}
+    b_drg = float(blue_macro.get("first_dragon_rate", 0.0))
+    r_drg = float(red_macro.get("first_dragon_rate", 0.0))
+    b_grub = float(blue_macro.get("first_voidgrub_rate", 0.0))
+    r_grub = float(red_macro.get("first_voidgrub_rate", 0.0))
+
+    insights: list[str] = []
+    if b_drg - r_drg >= 0.2:
+        insights.append(f"{blue_team} prioritizes 1st Dragon ({round(b_drg * 100)}% vs {round(r_drg * 100)}%).")
+    elif r_drg - b_drg >= 0.2:
+        insights.append(f"{red_team} contests 1st Dragon heavily ({round(r_drg * 100)}% vs {round(b_drg * 100)}%).")
+    if r_grub - b_grub >= 0.2:
+        insights.append(f"{red_team} leans toward 1st Voidgrubs ({round(r_grub * 100)}% vs {round(b_grub * 100)}%).")
+    elif b_grub - r_grub >= 0.2:
+        insights.append(f"{blue_team} prioritizes 1st Voidgrubs ({round(b_grub * 100)}% vs {round(r_grub * 100)}%).")
+    b_top = float(b_prox.get("top_pct", 0.0))
+    r_top = float(r_prox.get("top_pct", 0.0))
+    if abs(b_top - r_top) >= 20.0:
+        leader = blue_team if b_top > r_top else red_team
+        insights.append(f"{leader} commits more early jungle pressure topside ({max(b_top, r_top):.1f}% vs {min(b_top, r_top):.1f}%).")
+    if contested:
+        top_names = ", ".join(c["champion"] for c in contested[:3])
+        insights.append(f"Top contested comfort picks across both pools: {top_names}.")
+
+    return {
+        "blue": {
+            "team_name": blue_team,
+            "games_analyzed": int(blue_macro.get("games_analyzed", 0)),
+            "win_rate": float(blue_macro.get("win_rate", 0.0)),
+            "first_dragon_rate": b_drg,
+            "first_voidgrub_rate": b_grub,
+            "first_tower_rate": float(blue_macro.get("first_tower_rate", 0.0)),
+            "early_jungle_proximity": b_prox,
+        },
+        "red": {
+            "team_name": red_team,
+            "games_analyzed": int(red_macro.get("games_analyzed", 0)),
+            "win_rate": float(red_macro.get("win_rate", 0.0)),
+            "first_dragon_rate": r_drg,
+            "first_voidgrub_rate": r_grub,
+            "first_tower_rate": float(red_macro.get("first_tower_rate", 0.0)),
+            "early_jungle_proximity": r_prox,
+        },
+        "contested_comfort": contested,
+        "insights": insights,
+    }
+
+
 def recommend_next_actions(
     state: FearlessSeriesState,
     opponent_pool: dict[str, list[dict[str, Any]]] | None = None,
@@ -721,6 +832,8 @@ def recommend_next_actions(
     ally_base_unassigned = len(ally_cov_now["unassigned"])
     opp_cov_now = solve_role_coverage(opp_picks) if opp_picks else {"open_roles": list(ROLES_ORDER), "unassigned": []}
     opp_base_unassigned = len(opp_cov_now["unassigned"])
+    baseline_mu = evaluate_draft_matchup(state.current_picks["blue"], state.current_picks["red"])
+    baseline_side_prob = float(baseline_mu[f"{side}_win_prob"])
 
     recommendations: list[dict[str, Any]] = []
     for champ_name in state.available_champions():
@@ -753,6 +866,8 @@ def recommend_next_actions(
         role_fit = 0.0
         opp_role_fit = 0.0
         opp_synergy = 0.0
+        assigned_role: str | None = None
+        delta_win_prob = 0.0
         if action_type == "ban" and opp_picks:
             if len(opp_picks) < 5:
                 opp_next_cov = solve_role_coverage(opp_picks + [champ_name])
@@ -780,6 +895,14 @@ def recommend_next_actions(
                     role_fit += 0.70 + (0.10 if meta.roles[0] in ally_open_roles else 0.0)
                 else:
                     role_fit -= 1.25
+                for r_name, c_name in ally_next_cov["assigned"].items():
+                    if c_name == champ_name:
+                        assigned_role = r_name
+                        break
+            sim_blue = ally_picks + [champ_name] if side == "blue" else state.current_picks["blue"]
+            sim_red = ally_picks + [champ_name] if side == "red" else state.current_picks["red"]
+            proj_mu = evaluate_draft_matchup(sim_blue, sim_red)
+            delta_win_prob = round(float(proj_mu[f"{side}_win_prob"]) - baseline_side_prob, 1)
 
         if action_type == "ban":
             # Bans prioritize opponent comfort + open-role relevance + synergy denial + meta power + counter threat.
@@ -822,6 +945,8 @@ def recommend_next_actions(
                 "roles": list(meta.roles),
                 "damage_type": meta.damage_type,
                 "score": round(score, 3),
+                "delta_win_prob": delta_win_prob,
+                "assigned_role": assigned_role,
                 "squeeze_targets": squeeze_targets,
                 "breakdown": {
                     "base_power": round(meta.base_power, 2),
@@ -937,6 +1062,7 @@ def export_scouting_brief(
     macro: dict[str, Any],
     pinches: list[dict[str, Any]],
     recommendations: list[dict[str, Any]],
+    contested_comfort: list[dict[str, Any]] | None = None,
 ) -> str:
     """Render a coach-ready Markdown scouting and Fearless Draft game-prep brief."""
     turn = state.current_turn
@@ -1004,12 +1130,23 @@ def export_scouting_brief(
     if recommendations:
         for idx, rec in enumerate(recommendations, start=1):
             sq = f" | Pinches: {', '.join(rec['squeeze_targets'])}" if rec.get("squeeze_targets") else ""
+            dw = rec.get("delta_win_prob")
+            dw_txt = f" | Win Δ {dw:+.1f}%" if isinstance(dw, (int, float)) and dw != 0 else ""
             lines.append(
                 f"{idx}. **{rec['champion']}** ({'/'.join(rec['roles'])}, {rec['damage_type']}) — "
-                f"Score `{rec['score']:.2f}` — {rec['reason']}{sq}"
+                f"Score `{rec['score']:.2f}`{dw_txt} — {rec['reason']}{sq}"
             )
     else:
         lines.append("- Draft complete; advance to the next game to lock picks series-wide.")
+
+    if contested_comfort:
+        lines.extend(["", "## Contested Comfort Priorities (Shared Pool)"])
+        for c in contested_comfort[:5]:
+            lines.append(
+                f"- **{c['champion']}** ({'/'.join(c['roles'])}) — "
+                f"Blue {c['blue_picks']}p ({round(c['blue_win_rate'] * 100)}% WR) vs "
+                f"Red {c['red_picks']}p ({round(c['red_win_rate'] * 100)}% WR)"
+            )
 
     if state.completed_games:
         lines.extend(["", "## Completed Games in Series"])

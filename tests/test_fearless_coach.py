@@ -17,7 +17,9 @@ from src.fearless_engine import (
     DraftError,
     FearlessSeriesState,
     analyze_comp_profile,
+    analyze_contested_comfort,
     analyze_pool_pinches,
+    build_head_to_head_prep,
     build_role_depth_summary,
     evaluate_draft_matchup,
     export_scouting_brief,
@@ -220,7 +222,7 @@ def test_v02_endpoints_undo_grid_ingest_brief_and_metrics() -> None:
     base = f"http://127.0.0.1:{port}"
     try:
         health = json.loads(urllib.request.urlopen(f"{base}/healthz", timeout=5).read())
-        assert health["ok"] is True and health["version"] == "0.8.0"
+        assert health["ok"] is True and health["version"] == "0.9.0"
         assert health["catalog_size"] >= 72
 
         # Auto-step then undo via POST /api/draft/undo.
@@ -503,9 +505,9 @@ def test_concurrent_http_burst_and_v04_endpoints() -> None:
         dup_res = json.loads(urllib.request.urlopen(dup_req, timeout=5).read())
         assert "skipped_duplicates" in dup_res["summary"]
 
-        # GET /api/export/series returns complete v0.8.0 JSON snapshot.
+        # GET /api/export/series returns complete v0.9.0 JSON snapshot.
         exp = json.loads(urllib.request.urlopen(f"{base}/api/export/series", timeout=5).read())
-        assert exp["version"] == "0.8.0" and exp["catalog_size"] >= 72
+        assert exp["version"] == "0.9.0" and exp["catalog_size"] >= 72
 
         # 20-thread concurrent HTTP burst across reads and writes must succeed cleanly.
         def worker(idx: int) -> int:
@@ -873,7 +875,7 @@ def test_v08_grid_series_sync_and_name_hydration() -> None:
     base = f"http://127.0.0.1:{port}"
     try:
         health = json.loads(urllib.request.urlopen(f"{base}/healthz", timeout=5).read())
-        assert health["version"] == "0.8.0"
+        assert health["version"] == "0.9.0"
 
         ingest_req = urllib.request.Request(
             f"{base}/api/grid/ingest",
@@ -907,6 +909,130 @@ def test_v08_grid_series_sync_and_name_hydration() -> None:
         with pytest.raises(urllib.error.HTTPError) as miss_err:
             urllib.request.urlopen(miss_req, timeout=5)
         assert miss_err.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+        app.store.close()
+
+
+def test_v09_contested_comfort_delta_prob_side_swap_sync_and_head() -> None:
+    # 1. Contested comfort picks & brief section.
+    blue_pool = {
+        "mid": [{"champion": "Azir", "picks": 4, "wins": 3, "win_rate": 0.75}],
+        "support": [{"champion": "Rell", "picks": 3, "wins": 2, "win_rate": 0.67}],
+    }
+    red_pool = {
+        "mid": [{"champion": "Azir", "picks": 5, "wins": 4, "win_rate": 0.8}],
+        "support": [{"champion": "Rell", "picks": 2, "wins": 1, "win_rate": 0.5}],
+    }
+    contested = analyze_contested_comfort(blue_pool, red_pool, {"Azir"})
+    assert [c["champion"] for c in contested] == ["Rell"]
+
+    # 2. Pick recommendations expose delta_win_prob and exact assigned_role; bans keep 0.0 / None.
+    series = FearlessSeriesState(best_of=5)
+    ban_recs = recommend_next_actions(series, opponent_pool=red_pool, top_k=3, ally_pool=blue_pool)
+    assert all(r["delta_win_prob"] == 0.0 and r["assigned_role"] is None for r in ban_recs)
+    for _, side, action in DRAFT_SEQUENCE[:6]:
+        series.apply_action(side, action, series.available_champions()[-1])
+    pick_recs = recommend_next_actions(series, opponent_pool=red_pool, top_k=5, ally_pool=blue_pool)
+    assert any(r["delta_win_prob"] != 0.0 for r in pick_recs)
+    assert all(r["assigned_role"] in ("top", "jungle", "mid", "bot", "support") for r in pick_recs)
+
+    brief = export_scouting_brief(
+        series,
+        "Apex Horizon",
+        {
+            "games_analyzed": 2,
+            "win_rate": 0.5,
+            "first_dragon_rate": 0.5,
+            "first_voidgrub_rate": 0.5,
+            "first_tower_rate": 0.5,
+            "early_jungle_proximity": {"top_pct": 50.0, "mid_pct": 25.0, "bot_pct": 25.0},
+        },
+        [],
+        pick_recs,
+        contested_comfort=contested,
+    )
+    assert "Contested Comfort Priorities" in brief and "Rell" in brief
+
+    # 3. GRID per-game side-swap hydration in Game 2 & completed-series guard.
+    store = GridScoutingStore(":memory:")
+    swap_lines = [
+        json.dumps(
+            {
+                "seriesId": "swap-bo3",
+                "sequenceNumber": 1,
+                "seriesState": {
+                    "includesFullState": True,
+                    "tournament": "LTA Playoffs",
+                    "format": "Bo3",
+                    "teams": [{"id": "team-a", "name": "Alpha"}, {"id": "team-b", "name": "Beta"}],
+                    "games": [{"number": 1, "winnerTeamId": "team-a"}, {"number": 2, "clockSec": 0}],
+                },
+                "events": [
+                    {
+                        "type": "team-picked-character",
+                        "gameNumber": 1,
+                        "gameClockSec": 0,
+                        "actor": {"teamId": "team-a", "side": "blue", "playerId": "a-mid"},
+                        "target": {"name": "Orianna", "role": "mid"},
+                    },
+                    {
+                        "type": "team-banned-character",
+                        "gameNumber": 2,
+                        "gameClockSec": 0,
+                        "actor": {"teamId": "team-b", "side": "blue"},
+                        "target": {"name": "Azir"},
+                    },
+                    {
+                        "type": "team-banned-character",
+                        "gameNumber": 2,
+                        "gameClockSec": 0,
+                        "actor": {"teamId": "team-a", "side": "red"},
+                        "target": {"name": "Vi"},
+                    },
+                ],
+            }
+        )
+    ]
+    store.ingest_jsonl_lines(swap_lines)
+    snap = store.get_series_draft_snapshot("swap-bo3")
+    assert snap is not None
+    assert snap["blue_team_id"] == "team-b" and snap["blue_team"] == "Beta"
+    assert snap["red_team_id"] == "team-a" and snap["red_team"] == "Alpha"
+    assert snap["is_series_complete"] is False
+    hydrated = FearlessSeriesState.from_grid_snapshot(snap)
+    assert hydrated.blue_team == "Beta" and hydrated.red_team == "Alpha"
+    assert hydrated.series_score == {"blue": 0, "red": 1}
+
+    prep = build_head_to_head_prep(
+        "Alpha",
+        "Beta",
+        store.get_team_macro_profile("team-a"),
+        store.get_team_macro_profile("team-b"),
+        blue_pool,
+        red_pool,
+        set(),
+    )
+    assert prep["contested_comfort"] and prep["insights"]
+    store.close()
+
+    # 4. HTTP GET /api/matchup-prep + HEAD probes.
+    server, app = create_server("127.0.0.1", 0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        head_req = urllib.request.Request(f"{base}/healthz", method="HEAD")
+        head_resp = urllib.request.urlopen(head_req, timeout=5)
+        assert head_resp.status == 200
+        assert head_resp.read() == b""
+
+        prep_res = json.loads(urllib.request.urlopen(f"{base}/api/matchup-prep?opp=apex-horizon", timeout=5).read())
+        assert "contested_comfort" in prep_res and "blue" in prep_res and "red" in prep_res
+        st_res = json.loads(urllib.request.urlopen(f"{base}/api/state?opp=apex-horizon", timeout=5).read())
+        assert "contested_comfort" in st_res
     finally:
         server.shutdown()
         server.server_close()

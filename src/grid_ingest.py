@@ -222,6 +222,12 @@ class GridScoutingStore:
                 if ev_type in ("team-banned-character", "team-picked-character"):
                     action_type = "ban" if "banned" in ev_type else "pick"
                     champ = str(target.get("name") or target.get("id") or "")
+                    if team_id and side in ("blue", "red"):
+                        side_col = "blue_team_id" if side == "blue" else "red_team_id"
+                        cur.execute(
+                            f"UPDATE games SET {side_col} = ? WHERE series_id = ? AND game_number = ? AND {side_col} != ?",
+                            (team_id, series_id, game_num, team_id),
+                        )
                     cur.execute(
                         """
                         INSERT OR IGNORE INTO draft_actions
@@ -650,10 +656,18 @@ class GridScoutingStore:
             fmt = str(s_row["format"] or "Bo5")
             best_of = 3 if "3" in fmt else 5
             max_games = 3 if best_of == 3 else 5
+            wins_needed = (best_of // 2) + 1
+
+            team_names: dict[str, str] = {
+                str(s_row["blue_team_id"]): str(s_row["blue_team_name"]),
+                str(s_row["red_team_id"]): str(s_row["red_team_name"]),
+            }
 
             completed_games: list[dict[str, Any]] = []
             active_game = 1
             active_actions: list[dict[str, Any]] = []
+            active_blue_id = str(s_row["blue_team_id"])
+            active_red_id = str(s_row["red_team_id"])
 
             highest_game = max([int(g["game_number"]) for g in games_rows], default=1)
             for idx, g in enumerate(games_rows):
@@ -669,8 +683,8 @@ class GridScoutingStore:
                     completed_games.append(
                         {
                             "game": g_num,
-                            "blue_team": str(s_row["blue_team_name"]) if b_id == s_row["blue_team_id"] else str(s_row["red_team_name"]),
-                            "red_team": str(s_row["red_team_name"]) if r_id == s_row["red_team_id"] else str(s_row["blue_team_name"]),
+                            "blue_team": team_names.get(b_id, b_id),
+                            "red_team": team_names.get(r_id, r_id),
                             "blue_team_id": b_id,
                             "red_team_id": r_id,
                             "winner_side": winner_side,
@@ -684,9 +698,31 @@ class GridScoutingStore:
                     if is_last_recorded:
                         active_game = min(max_games, g_num + 1)
                         active_actions = []
+                        active_blue_id = b_id
+                        active_red_id = r_id
                 else:
                     active_game = min(max_games, g_num)
                     active_actions = g_actions
+                    active_blue_id = str(g["blue_team_id"])
+                    active_red_id = str(g["red_team_id"])
+
+            win_counts: dict[str, int] = {}
+            for cg in completed_games:
+                w_id = cg.get("winner_team_id")
+                if w_id:
+                    win_counts[str(w_id)] = win_counts.get(str(w_id), 0) + 1
+            series_winner_id = s_row["winner_team_id"]
+            if not series_winner_id:
+                for t_id, cnt in win_counts.items():
+                    if cnt >= wins_needed:
+                        series_winner_id = t_id
+                        break
+            is_series_complete = bool(
+                series_winner_id is not None
+                or len(completed_games) >= max_games
+            )
+            if is_series_complete:
+                active_actions = []
 
             if not games_rows:
                 active_game = 1
@@ -697,13 +733,15 @@ class GridScoutingStore:
                 "series_id": str(s_row["series_id"]),
                 "tournament": str(s_row["tournament"]),
                 "best_of": best_of,
-                "blue_team": str(s_row["blue_team_name"]),
-                "red_team": str(s_row["red_team_name"]),
-                "blue_team_id": str(s_row["blue_team_id"]),
-                "red_team_id": str(s_row["red_team_id"]),
+                "blue_team": team_names.get(active_blue_id, active_blue_id),
+                "red_team": team_names.get(active_red_id, active_red_id),
+                "blue_team_id": active_blue_id,
+                "red_team_id": active_red_id,
                 "completed_games": completed_games,
                 "current_game": active_game,
                 "active_actions": active_actions,
+                "is_series_complete": is_series_complete,
+                "series_winner_team_id": series_winner_id,
             }
 
 
